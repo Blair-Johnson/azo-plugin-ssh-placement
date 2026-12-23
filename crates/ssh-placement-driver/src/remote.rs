@@ -43,7 +43,7 @@ pub struct SshConfig {
 }
 
 fn default_target() -> String {
-    String::from("bjohnson@fomalhaut.local")
+    String::new()
 }
 
 fn default_ssh_bin() -> String {
@@ -1114,7 +1114,13 @@ pub async fn launch_remote_managed_child(
     // Real SSH mode (`ssh <ssh_args> <target> sh -c ...`)
     let target = target_override
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or(cfg.target.as_str());
+        .unwrap_or(cfg.target.as_str())
+        .trim();
+    if target.is_empty() {
+        return Err(String::from(
+            "no SSH target configured (set ssh_placement.target in /config -> Plugins, ssh-placement.json, or pass placement_params.target / placement='ssh:user@host')",
+        ));
+    }
     let safe_sid = safe_component(child_session_id);
     let remote_home_expr = if cfg.remote_azo_home.trim().is_empty() {
         String::from("\"$HOME/.local/share/azo-rs\"")
@@ -1329,6 +1335,12 @@ PYEOF
 }
 
 async fn run_ssh_command(cfg: &SshConfig, target: &str, script: &str) -> Result<String, String> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err(String::from(
+            "no SSH target configured (set ssh_placement.target in /config -> Plugins or ssh-placement.json)",
+        ));
+    }
     let mut child = Command::new(&cfg.ssh_bin)
         .args(&cfg.ssh_args)
         .arg(target)
@@ -1513,6 +1525,9 @@ pub async fn list_remote_saved_sessions(
         let remote_home = cfg.effective_azo_home(local_root);
         return Ok(read_local_shim_saved_sessions(&remote_home, remote_project));
     }
+    if cfg.target.trim().is_empty() {
+        return Ok(Vec::new());
+    }
     let remote_home_expr = if cfg.remote_azo_home.trim().is_empty() {
         String::from("\"$HOME/.local/share/azo-rs\"")
     } else {
@@ -1638,6 +1653,9 @@ pub async fn list_remote_live_sessions(
             .into_iter()
             .filter(|r| !r.status.eq_ignore_ascii_case("stopped"))
             .collect());
+    }
+    if cfg.target.trim().is_empty() {
+        return Ok(Vec::new());
     }
     let remote_home_expr = if cfg.remote_azo_home.trim().is_empty() {
         String::from("\"$HOME/.local/share/azo-rs\"")
