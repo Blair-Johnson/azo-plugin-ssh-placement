@@ -1,0 +1,11 @@
+{
+  "target": "bjohnson@fomalhaut.local",
+  "ssh_bin": "ssh",
+  "ssh_args": ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"],
+  "remote_azo_bin": "azo",
+  "remote_azo_home": "",
+  "remote_workdir": "",
+  "remote_project": "",
+  "remote_env": {},
+  "local_shim_mode": false
+}

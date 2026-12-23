@@ -1,0 +1,48 @@
+[plugin]
+slug = "azo-plugin-ssh-placement"
+name = "azo-plugin-ssh-placement"
+version = "0.1.0"
+description = "Spawn, attach, and manage Agent Zoo subagents and saved sessions on remote machines over SSH"
+default_policy = "enabled"
+default_modes = ["default"]
+wasm = "ssh_placement.wasm"
+config_files = ["ssh-placement.json"]
+
+[plugin.drivers.ssh_driver]
+command = ["./bin/azo-ssh-placement-driver"]
+effects = [
+    "ssh_placement.run_child",
+    "ssh_placement.send_child",
+    "ssh_placement.catalog_op",
+    "ssh_placement.live_op",
+    "ssh_placement.prepare_proxy",
+    "ssh_placement.retire_proxy",
+]
+posts = []
+
+[plugin.custom_effects."ssh_placement.run_child"]
+survivable = true
+
+[plugin.custom_effects."ssh_placement.send_child"]
+survivable = false
+
+[plugin.custom_effects."ssh_placement.catalog_op"]
+survivable = false
+
+[plugin.custom_effects."ssh_placement.live_op"]
+survivable = false
+
+[plugin.custom_effects."ssh_placement.prepare_proxy"]
+survivable = false
+
+[plugin.custom_effects."ssh_placement.retire_proxy"]
+survivable = false
+
+[build]
+wasm_package = "ssh-placement-wasm"
+wasm_target = "wasm32-unknown-unknown"
+
+[[build.drivers]]
+package = "ssh-placement-driver"
+bin = "azo-ssh-placement-driver"
+output = "bin/azo-ssh-placement-driver"
