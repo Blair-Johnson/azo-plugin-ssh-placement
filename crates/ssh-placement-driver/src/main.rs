@@ -167,6 +167,36 @@ async fn send_ctrl_rpc(sock_path: &Path, req: &Value) -> Result<Value, String> {
         .ok_or_else(|| String::from("ctrl socket closed before response"))
 }
 
+fn apply_cfg_overrides(cfg: &mut SshConfig, req: &Value) {
+    let Some(ov) = req.get("cfg_overrides").and_then(Value::as_object) else {
+        return;
+    };
+    if let Some(t) = ov
+        .get("target")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cfg.target = t.to_string();
+    }
+    if let Some(wd) = ov
+        .get("remote_workdir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cfg.remote_workdir = wd.to_string();
+    }
+    if let Some(bin) = ov
+        .get("remote_azo_bin")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cfg.remote_azo_bin = bin.to_string();
+    }
+}
+
 fn map_wire_terminal_to_outcome(terminal: &Value) -> OpOutcome {
     match terminal.get("kind").and_then(Value::as_str) {
         Some("completed") => match terminal.get("result") {
@@ -390,13 +420,14 @@ impl SshPlacementDriver {
             .and_then(Value::as_str)
             .map(String::from);
 
-        let (cfg, ctx) = {
+        let (mut cfg, ctx) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(ref ctx) = st.ctx else {
                 return OpOutcome::Failed(String::from("driver not initialized"));
             };
             (st.cfg.clone(), ctx.clone())
         };
+        apply_cfg_overrides(&mut cfg, &req);
         let effective_target = target_override
             .as_deref()
             .filter(|s| !s.trim().is_empty())
@@ -600,13 +631,14 @@ impl SshPlacementDriver {
     }
 
     async fn handle_catalog_op(self: Arc<Self>, req: Value) -> OpOutcome {
-        let (cfg, ctx) = {
+        let (mut cfg, ctx) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(ref ctx) = st.ctx else {
                 return OpOutcome::Failed(String::from("driver not initialized"));
             };
             (st.cfg.clone(), ctx.clone())
         };
+        apply_cfg_overrides(&mut cfg, &req);
         let op = req.get("op").and_then(Value::as_str).unwrap_or("");
         match op {
             "list" => {
@@ -731,13 +763,14 @@ impl SshPlacementDriver {
     }
 
     async fn handle_live_op(self: Arc<Self>, req: Value) -> OpOutcome {
-        let (cfg, ctx) = {
+        let (mut cfg, ctx) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(ref ctx) = st.ctx else {
                 return OpOutcome::Failed(String::from("driver not initialized"));
             };
             (st.cfg.clone(), ctx.clone())
         };
+        apply_cfg_overrides(&mut cfg, &req);
         let op = req.get("op").and_then(Value::as_str).unwrap_or("");
         match op {
             "list_live" => {

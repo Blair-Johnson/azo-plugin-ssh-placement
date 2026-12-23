@@ -21,8 +21,8 @@ use azo_plugin_sdk::live_registry::{
     submit_reserve, submit_retire, submit_rotate,
 };
 use azo_plugin_sdk::placement::{
-    PlacedProviderLedger, PlacedRunOutcome, PlacedSendOutcome, PlacementDescriptor,
-    PlacementDisplay, PlacementDisplayField, PreparePlacementOutcome, PreparedSessionPlacement,
+    PlacedProviderLedger, PlacedRunOutcome, PlacedSendOutcome, PlacementDisplay,
+    PlacementDisplayField, PreparePlacementOutcome, PreparedSessionPlacement,
     QUERY_ID_REQUIRED_RELOAD_TAGS, RequiredReloadTag, SendAck, SessionError, SessionEvent,
     SessionRunOutcome, TAG_SESSION_PLACEMENT_HANDLERS, WIRE_KIND_LOCAL_CWD_INIT, WireEnvelope,
     add_placement_provider_hooks, decode_prepare_placement_fold, decode_run_cancel,
@@ -32,9 +32,10 @@ use azo_plugin_sdk::placement::{
 use azo_plugin_sdk::serde_json::{self, Value, json};
 use azo_plugin_sdk::sessions::{ComponentDesc, QueryKindDesc, derive_placed_session_id};
 use azo_plugin_sdk::{
-    ABI_VERSION, CONTROL_CONTINUE, CONTROL_STOP, Id, JsonValue, UniqueId, cancel, json_obj,
-    json_str, json_u64, ops_json, read_input, session_id, state_get_typed, state_put_typed,
-    submit_typed, submit_typed_with_meta, write_error, write_output_json, write_output_typed,
+    ABI_VERSION, CONTROL_CONTINUE, CONTROL_STOP, Id, JsonValue, UniqueId, cancel, json_i64,
+    json_obj, json_str, json_u64, ops_json, query_json, read_input, session_id, state_get_typed,
+    state_put_typed, submit_typed, submit_typed_with_meta, write_error, write_output_json,
+    write_output_typed,
 };
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +46,15 @@ const SLICE_RUNTIME: &str = "ssh_placement.runtime";
 
 const PLACEMENT_SSH: &str = "ssh";
 const PROVIDER_SSH: &str = "ssh";
+
+const SETTING_SSH_TARGET: &str = "ssh_placement.target";
+const SETTING_SSH_REMOTE_WORKDIR: &str = "ssh_placement.remote_workdir";
+const SETTING_SSH_REMOTE_AZO_BIN: &str = "ssh_placement.remote_azo_bin";
+
+const QUERY_ID_CONFIG_SPECS: &str = "l1.config.specs";
+const QUERY_ID_CONFIG_VALIDATE: &str = "l1.config.validate";
+const QUERY_ID_CONFIG_RESOLVE: &str = "l1.config.resolve";
+const QUERY_ID_PLUGIN_SETTINGS_UI_META: &str = "l3.frontend.plugin_settings.ui_meta";
 
 const EFF_RUN_CHILD: &str = "ssh_placement.run_child";
 const EFF_SEND_CHILD: &str = "ssh_placement.send_child";
@@ -72,6 +82,9 @@ struct HandlerMap {
     qry_required_reload_tags: i32,
     qry_collect_catalog_providers: i32,
     qry_collect_live_providers: i32,
+    qry_config_specs: i32,
+    qry_config_validate: i32,
+    qry_plugin_settings_ui_meta: i32,
     io_run_child: i32,
     io_send_child: i32,
     io_catalog_op: i32,
@@ -88,6 +101,11 @@ fn build_component() -> (ComponentDesc, HandlerMap) {
     let lh = add_live_session_provider_hooks(&mut comp);
     let qry_required_reload_tags =
         comp.ensure_on_query(QueryKindDesc::Collect, QUERY_ID_REQUIRED_RELOAD_TAGS);
+    let qry_config_specs = comp.ensure_on_query(QueryKindDesc::Collect, QUERY_ID_CONFIG_SPECS);
+    let qry_config_validate =
+        comp.ensure_on_query(QueryKindDesc::Collect, QUERY_ID_CONFIG_VALIDATE);
+    let qry_plugin_settings_ui_meta =
+        comp.ensure_on_query(QueryKindDesc::Collect, QUERY_ID_PLUGIN_SETTINGS_UI_META);
 
     for eff in [
         EFF_RUN_CHILD,
@@ -128,6 +146,9 @@ fn build_component() -> (ComponentDesc, HandlerMap) {
         qry_required_reload_tags,
         qry_collect_catalog_providers: ch.query_collect_providers,
         qry_collect_live_providers: lh.query_collect_providers,
+        qry_config_specs,
+        qry_config_validate,
+        qry_plugin_settings_ui_meta,
         io_run_child,
         io_send_child,
         io_catalog_op,
@@ -347,6 +368,128 @@ fn live_op_set() -> BTreeSet<UniqueId> {
     set
 }
 
+fn resolve_setting_str(key: &str) -> Option<String> {
+    let val = query_json(QUERY_ID_CONFIG_RESOLVE, &json_str(key)).ok()?;
+    if val.get("type").and_then(JsonValue::as_str) == Some("str") {
+        val.get("v")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    } else {
+        None
+    }
+}
+
+fn current_cfg_overrides() -> Value {
+    let mut obj = serde_json::Map::new();
+    if let Some(t) = resolve_setting_str(SETTING_SSH_TARGET) {
+        obj.insert(String::from("target"), Value::String(t));
+    }
+    if let Some(wd) = resolve_setting_str(SETTING_SSH_REMOTE_WORKDIR) {
+        obj.insert(String::from("remote_workdir"), Value::String(wd));
+    }
+    if let Some(bin) = resolve_setting_str(SETTING_SSH_REMOTE_AZO_BIN) {
+        obj.insert(String::from("remote_azo_bin"), Value::String(bin));
+    }
+    Value::Object(obj)
+}
+
+fn build_config_specs() -> JsonValue {
+    let setting_str = |v: &str| json_obj([("type", json_str("str")), ("v", json_str(v))]);
+    let spec = |key: &str, desc: &str, default: &str| {
+        json_obj([
+            ("key", json_str(key)),
+            ("description", json_str(desc)),
+            ("default", setting_str(default)),
+            ("allow_global", JsonValue::Bool(true)),
+        ])
+    };
+    JsonValue::Array(vec![
+        spec(
+            SETTING_SSH_TARGET,
+            "Default SSH target (`user@host`) used when launching subagents with placement='ssh' without an explicit target.",
+            "",
+        ),
+        spec(
+            SETTING_SSH_REMOTE_WORKDIR,
+            "Default working directory on the remote SSH host when placement_params.workdir is omitted.",
+            "",
+        ),
+        spec(
+            SETTING_SSH_REMOTE_AZO_BIN,
+            "Path or binary name of `azo` on the remote SSH host (default: 'azo').",
+            "azo",
+        ),
+    ])
+}
+
+fn validate_config_setting(raw: &[u8]) -> Vec<String> {
+    let Ok(req) = serde_json::from_slice::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(key) = req.get("key").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    if !matches!(
+        key,
+        SETTING_SSH_TARGET | SETTING_SSH_REMOTE_WORKDIR | SETTING_SSH_REMOTE_AZO_BIN
+    ) {
+        return Vec::new();
+    }
+    let val = req.get("value").unwrap_or(&Value::Null);
+    if val.is_null() || val.get("type").and_then(Value::as_str) == Some("null") {
+        return Vec::new();
+    }
+    if val.get("type").and_then(Value::as_str) != Some("str") {
+        return vec![format!("{key} must be a string")];
+    }
+    let s = val.get("v").and_then(Value::as_str).unwrap_or("").trim();
+    if key == SETTING_SSH_TARGET && !s.is_empty()
+        && let Err(msg) = validate_ssh_target(s)
+    {
+        return vec![msg];
+    }
+    Vec::new()
+}
+
+fn build_plugin_settings_ui_meta() -> JsonValue {
+    let row = |key: &str, label: &str, help: &str, order: i64| {
+        json_obj([
+            ("wire_key", json_str(key)),
+            ("setting_key", json_str(key)),
+            ("group", json_str("SSH Remote Placement")),
+            ("label", json_str(label)),
+            ("help", json_str(help)),
+            ("kind", json_str("text")),
+            ("writable", JsonValue::Bool(true)),
+            ("apply", json_str("live")),
+            ("persist_global", JsonValue::Bool(true)),
+            ("order_hint", json_i64(order)),
+        ])
+    };
+    JsonValue::Array(vec![
+        row(
+            SETTING_SSH_TARGET,
+            "Default SSH target",
+            "Default `user@host` destination for `placement: \"ssh\"` (overrides ssh-placement.json when non-empty).",
+            10,
+        ),
+        row(
+            SETTING_SSH_REMOTE_WORKDIR,
+            "Default remote workdir",
+            "Default working directory on the remote host when `placement_params.workdir` is omitted.",
+            20,
+        ),
+        row(
+            SETTING_SSH_REMOTE_AZO_BIN,
+            "Remote azo binary",
+            "Binary name or absolute path to `azo` on the remote host (default: `azo`).",
+            30,
+        ),
+    ])
+}
+
 fn is_ssh_placement(p: &str) -> bool {
     p == PLACEMENT_SSH || p.starts_with("ssh:")
 }
@@ -436,18 +579,75 @@ pub extern "C" fn azo_on_query(comp_idx: i32, query_idx: i32, input_len: i32) ->
     let (_, hm) = build_component();
     let raw = read_input(input_len);
 
-    if query_idx == hm.qry_collect_placements {
-        let desc = PlacementDescriptor {
-            name: Id::from(PLACEMENT_SSH),
-            aliases: Vec::new(),
-            description: String::from(
-                "Spawn subagent on a remote host over SSH (configured in ssh-placement.json)",
-            ),
-            params_hint: String::from("{\"target\": \"user@host\", \"workdir\": \"/remote/dir\"}"),
-            is_default: false,
-            supports_presets: false,
-            presets: Vec::new(),
+    if query_idx == hm.qry_config_specs {
+        return if write_output_json(&build_config_specs()) < 0 {
+            -1
+        } else {
+            0
         };
+    }
+
+    if query_idx == hm.qry_config_validate {
+        let errs = validate_config_setting(&raw);
+        return if write_output_typed(&errs) < 0 { -1 } else { 0 };
+    }
+
+    if query_idx == hm.qry_plugin_settings_ui_meta {
+        return if write_output_json(&build_plugin_settings_ui_meta()) < 0 {
+            -1
+        } else {
+            0
+        };
+    }
+
+    if query_idx == hm.qry_collect_placements {
+        let configured_target = resolve_setting_str(SETTING_SSH_TARGET);
+        let configured_workdir = resolve_setting_str(SETTING_SSH_REMOTE_WORKDIR);
+        let description = match &configured_target {
+            Some(t) => format!("Spawn subagent on a remote host over SSH (default target: {t})."),
+            None => String::from(
+                "Spawn subagent on a remote host over SSH (configure `ssh_placement.target` in /config -> Plugins or `ssh-placement.json`).",
+            ),
+        };
+        let mut docs = String::from(
+            "Spawns a managed `azo` child session on a remote machine over non-interactive SSH (`BatchMode=yes`), with live `/attach` proxying, `/reload` survival, and `Leave` + `--resume` support.\n\n\
+             **Placement ID forms:**\n\
+             - `\"ssh\"` — uses the configured default target.\n\
+             - `\"ssh:user@host\"` — shorthand to target a specific SSH host.\n\n\
+             **`params.placement_params` keys (do not use `cwd` for SSH placement):**\n\
+             - `target` (optional string): SSH destination (`user@host`), overrides the default target.\n\
+             - `workdir` (optional string): Absolute working directory on the remote host.\n",
+        );
+        if let Some(ref t) = configured_target {
+            docs.push_str(&format!("\n**Configured default target:** `{t}`\n"));
+        }
+        if let Some(ref wd) = configured_workdir {
+            docs.push_str(&format!("**Configured default remote workdir:** `{wd}`\n"));
+        }
+        docs.push_str(
+            "\n**Example `launch_session` call:**\n\
+             ```json\n\
+             {\n\
+               \"kind\": \"subagent\",\n\
+               \"prompt\": \"Run tests on the remote host and report failures.\",\n\
+               \"params\": {\n\
+                 \"placement\": \"ssh\",\n\
+                 \"placement_params\": { \"workdir\": \"/path/on/remote\" },\n\
+                 \"lifecycle\": \"yield\"\n\
+               }\n\
+             }\n\
+             ```",
+        );
+        let desc = json!({
+            "name": PLACEMENT_SSH,
+            "aliases": [],
+            "description": description,
+            "params_hint": "target?, workdir?",
+            "docs": docs,
+            "is_default": false,
+            "supports_presets": false,
+            "presets": [],
+        });
         return if write_output_typed(&vec![desc]) < 0 {
             -1
         } else {
@@ -516,7 +716,11 @@ pub extern "C" fn azo_on_query(comp_idx: i32, query_idx: i32, input_len: i32) ->
 
         let mut child_bootstrap = Vec::new();
         let mut display_fields = Vec::new();
-        let summary_host = target_opt.as_deref().unwrap_or("configured");
+        let default_target_setting = resolve_setting_str(SETTING_SSH_TARGET);
+        let summary_host = target_opt
+            .as_deref()
+            .or(default_target_setting.as_deref())
+            .unwrap_or("configured");
         display_fields.push(PlacementDisplayField {
             label: String::from("ssh_target"),
             value: String::from(summary_host),
@@ -812,6 +1016,7 @@ fn handle_run_start(raw: &[u8]) -> i32 {
         "child_session_id": child_sid,
         "placement": placement,
         "placement_params_json": payload.placement_params_json,
+        "cfg_overrides": current_cfg_overrides(),
         "init": payload.init,
         "bootstrap": payload.bootstrap,
     });
@@ -956,7 +1161,11 @@ fn handle_catalog_request(raw: &[u8]) -> i32 {
         }
     };
 
-    match submit_typed(EFF_CATALOG_OP, &req.op) {
+    let mut driver_req = serde_json::to_value(&req.op).unwrap_or(Value::Null);
+    if let Value::Object(ref mut m) = driver_req {
+        m.insert(String::from("cfg_overrides"), current_cfg_overrides());
+    }
+    match submit_typed(EFF_CATALOG_OP, &driver_req) {
         Ok(driver_op) => {
             let mut rt = RuntimeState::load();
             rt.catalog_ops.insert(
@@ -1015,7 +1224,11 @@ fn handle_live_request(raw: &[u8]) -> i32 {
         }
     };
 
-    match submit_typed(EFF_LIVE_OP, &req.op) {
+    let mut driver_req = serde_json::to_value(&req.op).unwrap_or(Value::Null);
+    if let Value::Object(ref mut m) = driver_req {
+        m.insert(String::from("cfg_overrides"), current_cfg_overrides());
+    }
+    match submit_typed(EFF_LIVE_OP, &driver_req) {
         Ok(driver_op) => {
             let mut rt = RuntimeState::load();
             rt.live_ops.insert(
