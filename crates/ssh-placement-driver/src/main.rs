@@ -57,6 +57,8 @@ struct DriverState {
     ctrl_tunnels: BTreeMap<String, Child>,
     /// Active local authenticated WS proxies keyed by reserved `instance_id`.
     proxies: BTreeMap<String, ProxyHandle>,
+    /// Set once `close_with_reason` starts so in-flight remote launches can honour shutdown/leave.
+    closing: Option<(ShutdownMode, CloseReason)>,
 }
 
 struct SshPlacementDriver {
@@ -424,9 +426,70 @@ impl SshPlacementDriver {
             Err(e) => return OpOutcome::Failed(e),
         };
 
-        let local_ctrl_sock = if cfg.local_shim_mode {
-            ready.remote_ctrl_sock.clone()
-        } else {
+        let mut handle = PersistedChildHandle {
+            op_id: op.op_id().to_string(),
+            session_id: child_sid.clone(),
+            target: effective_target.clone(),
+            remote_ctrl_sock: ready.remote_ctrl_sock.clone(),
+            local_ctrl_sock: if cfg.local_shim_mode {
+                ready.remote_ctrl_sock.clone()
+            } else {
+                String::new()
+            },
+            owner: owner.clone(),
+            last_seq: 0,
+        };
+        let closing_now = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !matches!(st.closing, Some((ShutdownMode::Terminate, CloseReason::Shutdown))) {
+                st.children_by_session
+                    .insert(handle.session_id.clone(), handle.clone());
+            }
+            st.closing
+        };
+        self.persist_handles();
+
+        if let Some((mode, CloseReason::Shutdown)) = closing_now {
+            let mut temp_tunnel = None;
+            let ctrl_sock = if cfg.local_shim_mode {
+                Some(PathBuf::from(&ready.remote_ctrl_sock))
+            } else if let Ok(dir) = short_sock_dir(&ctx.scratch_dir.to_string_lossy()) {
+                let sock = dir.join(short_sock_name("c", &child_sid));
+                match start_ssh_unix_forward(&cfg, &effective_target, &sock, &ready.remote_ctrl_sock)
+                    .await
+                {
+                    Ok(t) => {
+                        temp_tunnel = Some(t);
+                        Some(sock)
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            if let Some(sock) = ctrl_sock {
+                let req = match mode {
+                    ShutdownMode::Terminate => json!({
+                        "op": "cancel_run",
+                        "owner": owner,
+                    }),
+                    ShutdownMode::Leave => json!({
+                        "op": "parent_suspend_leave",
+                        "owner": owner,
+                        "deadline_ms": 5000,
+                    }),
+                };
+                let _ = tokio::time::timeout(Duration::from_secs(6), send_ctrl_rpc(&sock, &req))
+                    .await;
+            }
+            if let Some(mut t) = temp_tunnel {
+                let _ = t.kill().await;
+                let _ = t.wait().await;
+            }
+            return OpOutcome::Interrupted;
+        }
+
+        if !cfg.local_shim_mode {
             let sock = match short_sock_dir(&ctx.scratch_dir.to_string_lossy()) {
                 Ok(dir) => dir.join(short_sock_name("f", &child_sid)),
                 Err(e) => return OpOutcome::Failed(e),
@@ -435,24 +498,29 @@ impl SshPlacementDriver {
                 .await
             {
                 Ok(tunnel) => {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.ctrl_tunnels.insert(child_sid.clone(), tunnel);
+                    let (discard_tunnel, old_tunnel) = {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.closing.is_some() {
+                            (Some(tunnel), None)
+                        } else {
+                            (None, st.ctrl_tunnels.insert(child_sid.clone(), tunnel))
+                        }
+                    };
+                    if let Some(mut t) = discard_tunnel {
+                        let _ = t.kill().await;
+                        let _ = t.wait().await;
+                        return OpOutcome::Interrupted;
+                    }
+                    if let Some(mut old) = old_tunnel {
+                        let _ = old.kill().await;
+                        let _ = old.wait().await;
+                    }
                 }
                 Err(e) => return OpOutcome::Failed(e),
             }
-            sock.to_string_lossy().into_owned()
-        };
-
-        let handle = PersistedChildHandle {
-            op_id: op.op_id().to_string(),
-            session_id: child_sid.clone(),
-            target: effective_target,
-            remote_ctrl_sock: ready.remote_ctrl_sock.clone(),
-            local_ctrl_sock,
-            owner,
-            last_seq: 0,
-        };
-        self.record_child_handle(handle.clone());
+            handle.local_ctrl_sock = sock.to_string_lossy().into_owned();
+            self.record_child_handle(handle.clone());
+        }
 
         // Notify WASM immediately so it can spin up the authenticated local WS proxy & LiveRegistry lease!
         let _ = op
@@ -918,8 +986,10 @@ impl IpcDriverHandler for SshPlacementDriver {
                     continue;
                 };
 
-                // Re-establish SSH Unix forward if needed (real SSH mode).
-                if !cfg.local_shim_mode && !Path::new(&handle.local_ctrl_sock).exists()
+                // Re-establish SSH Unix forward in real SSH mode: a newly started driver process
+                // has no live `ctrl_tunnels`, and a previously killed `ssh -N -L` leaves its stale
+                // socket inode file on disk (`exists() == true` even though the forward is dead).
+                if !cfg.local_shim_mode
                     && let Ok(dir) = short_sock_dir(&ctx.scratch_dir.to_string_lossy())
                 {
                     let sock = dir.join(short_sock_name("r", &handle.session_id));
@@ -927,9 +997,16 @@ impl IpcDriverHandler for SshPlacementDriver {
                         start_ssh_unix_forward(&cfg, &handle.target, &sock, &handle.remote_ctrl_sock)
                             .await
                     {
-                        let mut st = this.state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.ctrl_tunnels.insert(handle.session_id.clone(), tunnel);
+                        let old_tunnel = {
+                            let mut st = this.state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.ctrl_tunnels.insert(handle.session_id.clone(), tunnel)
+                        };
+                        if let Some(mut old) = old_tunnel {
+                            let _ = old.kill().await;
+                            let _ = old.wait().await;
+                        }
                         handle.local_ctrl_sock = sock.to_string_lossy().into_owned();
+                        this.record_child_handle(handle.clone());
                     }
                 }
 
@@ -970,7 +1047,7 @@ impl IpcDriverHandler for SshPlacementDriver {
                         handle.local_ctrl_sock = if cfg.local_shim_mode {
                             ready.remote_ctrl_sock.clone()
                         } else if let Ok(dir) = short_sock_dir(&ctx.scratch_dir.to_string_lossy()) {
-                            let sock = dir.join(short_sock_name("r", &handle.session_id));
+                            let sock = dir.join(short_sock_name("r2", &handle.session_id));
                             if let Ok(tunnel) = start_ssh_unix_forward(
                                 &cfg,
                                 &handle.target,
@@ -979,8 +1056,14 @@ impl IpcDriverHandler for SshPlacementDriver {
                             )
                             .await
                             {
-                                let mut st = this.state.lock().unwrap_or_else(|e| e.into_inner());
-                                st.ctrl_tunnels.insert(handle.session_id.clone(), tunnel);
+                                let old_tunnel = {
+                                    let mut st = this.state.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.ctrl_tunnels.insert(handle.session_id.clone(), tunnel)
+                                };
+                                if let Some(mut old) = old_tunnel {
+                                    let _ = old.kill().await;
+                                    let _ = old.wait().await;
+                                }
                                 sock.to_string_lossy().into_owned()
                             } else {
                                 handle.local_ctrl_sock.clone()
@@ -1040,8 +1123,9 @@ impl IpcDriverHandler for SshPlacementDriver {
             state: Arc::clone(&self.state),
         });
         Box::pin(async move {
-            let (children_to_stop, clear_handles, tunnels, proxies) = {
+            let (cfg, ctx, children_to_stop, clear_handles, tunnels, proxies) = {
                 let mut st = this.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.closing = Some((mode, reason));
                 let (children, clear) = match (reason, mode) {
                     (CloseReason::Reload | CloseReason::Fatal, _) => (Vec::new(), false),
                     (CloseReason::Shutdown, ShutdownMode::Terminate) => (
@@ -1061,7 +1145,14 @@ impl IpcDriverHandler for SshPlacementDriver {
                 let proxies: Vec<ProxyHandle> = std::mem::take(&mut st.proxies)
                     .into_values()
                     .collect();
-                (children, clear, tunnels, proxies)
+                (
+                    st.cfg.clone(),
+                    st.ctx.clone(),
+                    children,
+                    clear,
+                    tunnels,
+                    proxies,
+                )
             };
 
             if reason == CloseReason::Shutdown {
@@ -1077,11 +1168,37 @@ impl IpcDriverHandler for SshPlacementDriver {
                             "deadline_ms": 5000,
                         }),
                     };
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(6),
-                        send_ctrl_rpc(Path::new(&h.local_ctrl_sock), &req),
-                    )
-                    .await;
+                    let mut temp_tunnel = None;
+                    let sock_path = if !h.local_ctrl_sock.is_empty() {
+                        Some(PathBuf::from(&h.local_ctrl_sock))
+                    } else if !cfg.local_shim_mode
+                        && let Some(ref c) = ctx
+                        && let Ok(dir) = short_sock_dir(&c.scratch_dir.to_string_lossy())
+                    {
+                        let sock = dir.join(short_sock_name("c", &h.session_id));
+                        match start_ssh_unix_forward(&cfg, &h.target, &sock, &h.remote_ctrl_sock)
+                            .await
+                        {
+                            Ok(t) => {
+                                temp_tunnel = Some(t);
+                                Some(sock)
+                            }
+                            Err(_) => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(sock) = sock_path {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(6),
+                            send_ctrl_rpc(&sock, &req),
+                        )
+                        .await;
+                    }
+                    if let Some(mut t) = temp_tunnel {
+                        let _ = t.kill().await;
+                        let _ = t.wait().await;
+                    }
                 }
                 if clear_handles {
                     this.persist_handles();
