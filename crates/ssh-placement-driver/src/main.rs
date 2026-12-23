@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use azo_driver_sdk::{
     BoxFuture, CloseReason, DriverContext, IpcDriverHandler, OpContext, OpOutcome, ReconcileOp,
-    ReconcileStatus, ShutdownMode, run_driver,
+    ReconcileStatus, SessionError, ShutdownMode, run_driver,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -497,9 +497,7 @@ impl SshPlacementDriver {
             .unwrap_or_default();
         let Some(handle) = self.find_child_by_op_or_session("", Some(target)) else {
             return OpOutcome::Completed(json!({
-                "session_error": {
-                    "NotFound": target
-                }
+                "session_error": SessionError::NotFound(target.to_string()),
             }));
         };
         let ctrl_req = json!({
@@ -588,9 +586,7 @@ impl SshPlacementDriver {
                         "title": one.title,
                         "updated_at_ms": one.updated_at_ms,
                     })),
-                    [] => OpOutcome::Completed(json!({
-                        "error": format!("remote ssh session '{session_ref}' not found")
-                    })),
+                    [] => OpOutcome::Completed(json!({ "not_found": true })),
                     _ => OpOutcome::Completed(json!({
                         "error": format!("ambiguous remote ssh session prefix '{session_ref}'")
                     })),
@@ -611,20 +607,27 @@ impl SshPlacementDriver {
                     Ok(e) => e,
                     Err(e) => return OpOutcome::Completed(json!({ "error": e })),
                 };
-                let resolved = entries
-                    .iter()
-                    .find(|e| e.session_id == session_ref)
-                    .or_else(|| {
-                        let m: Vec<_> = entries
-                            .iter()
-                            .filter(|e| e.session_id.starts_with(session_ref))
-                            .collect();
-                        if m.len() == 1 { Some(m[0]) } else { None }
-                    });
-                let Some(entry) = resolved else {
-                    return OpOutcome::Completed(json!({
-                        "error": format!("remote ssh session '{session_ref}' not found")
-                    }));
+                let resolved = if let Some(exact) =
+                    entries.iter().find(|e| e.session_id == session_ref)
+                {
+                    Ok(exact)
+                } else {
+                    let m: Vec<_> = entries
+                        .iter()
+                        .filter(|e| e.session_id.starts_with(session_ref))
+                        .collect();
+                    match m.as_slice() {
+                        [one] => Ok(*one),
+                        [] => Err(None),
+                        _ => Err(Some(format!(
+                            "ambiguous remote ssh session prefix '{session_ref}'"
+                        ))),
+                    }
+                };
+                let entry = match resolved {
+                    Ok(e) => e,
+                    Err(None) => return OpOutcome::Completed(json!({ "not_found": true })),
+                    Err(Some(msg)) => return OpOutcome::Completed(json!({ "error": msg })),
                 };
                 if protected.contains(&entry.session_id.as_str()) {
                     return OpOutcome::Completed(json!({

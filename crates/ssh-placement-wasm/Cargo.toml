@@ -9,3 +9,4 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 azo-plugin-sdk = { path = "../../../azo-rs-worktrees/extensible-session-placement/sdk/azo-plugin-sdk" }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }

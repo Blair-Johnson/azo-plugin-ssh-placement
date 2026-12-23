@@ -551,6 +551,7 @@ async fn subscribe_all(ws: &mut WsStream) {
             ],
             "state_prefixes": ["ui."],
             "event_streams": ["core.transcript", "core"],
+            "plugin_settings_v1": true,
             "state_cursor": 0,
             "event_cursor": 0,
             "transcript_hydration": {
@@ -643,6 +644,18 @@ where
     panic!("timed out waiting for ws frame ({desc}); saw {} frames: {seen:?}", seen.len());
 }
 
+fn assert_no_collect_faults(ready_path: &Path) {
+    let stderr_path = PathBuf::from(format!("{}.stderr.log", ready_path.display()));
+    let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+    assert!(
+        !stderr.contains("[azo-shell] collect query")
+            && !stderr.contains("CollectRequiredReloadTags fault"),
+        "expected ZERO Collect query faults in parent stderr ('{}'), found:\n{}",
+        stderr_path.display(),
+        stderr
+    );
+}
+
 fn is_subagent_prompt(body: &Value) -> bool {
     body.get("messages")
         .and_then(Value::as_array)
@@ -711,6 +724,9 @@ async fn e2e_ssh_subagent_full_lifecycle_proxy_live_discovery_and_saved_revive()
             // Parent turns:
             if txt.contains("REMOTE_STEERED_DONE") {
                 return MockTurn::Text(String::from("PARENT_CONFIRMS_REMOTE_STEERED_DONE"));
+            }
+            if txt.contains("call_parent_steer") {
+                return MockTurn::Text(String::from("Steered remote SSH subagent, waiting..."));
             }
             if txt.contains("REMOTE_PHASE_1_YIELDED")
                 && let Some(jid) = extract_sub_job_id(&txt)
@@ -837,9 +853,20 @@ async fn e2e_ssh_subagent_full_lifecycle_proxy_live_discovery_and_saved_revive()
         "proxy must reject wrong bearer token"
     );
 
-    // 6. Verify local authenticated proxy ACCEPTS host-minted LocalSecret and relays remote child!
+    // 6. Verify local authenticated proxy ACCEPTS host-minted LocalSecret and relays remote child
+    //    as a dumb forwarder (`expected_hello_instance_id` matches upstream `hello["instance_id"]`)!
+    assert_eq!(
+        local_proxy_lease["metadata"]["expected_hello_instance_id"].as_str(),
+        Some(remote_child_iid.as_str()),
+        "local proxy lease must publish expected_hello_instance_id = remote child instance_id: {local_proxy_lease}"
+    );
     let (child_ws, child_hello) = connect_ws(&proxy_ws_url, Some(&proxy_tok)).await;
     assert_eq!(child_hello["session_id"].as_str(), Some(child_sid.as_str()));
+    assert_eq!(
+        child_hello["instance_id"].as_str(),
+        Some(remote_child_iid.as_str()),
+        "dumb-forwarder proxy must preserve upstream hello.instance_id verbatim"
+    );
     drop(child_ws);
 
     // 7. Exercise `control:refresh_live_sessions` -> `core.live_sessions`!
@@ -866,7 +893,7 @@ async fn e2e_ssh_subagent_full_lifecycle_proxy_live_discovery_and_saved_revive()
         "remote ListLive must not leak loopback websocket_url"
     );
 
-    // 8. Exercise `control:prepare_attach` -> `core.attach { session_id, instance_id }`!
+    // 8. Exercise idempotent `control:prepare_attach` while run is active -> MUST reuse `proxy_iid`!
     send_control(
         &mut pws,
         json!({
@@ -887,6 +914,10 @@ async fn e2e_ssh_subagent_full_lifecycle_proxy_live_discovery_and_saved_revive()
     })
     .await;
     let prepared_iid = attach_state["value"]["instance_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        prepared_iid, proxy_iid,
+        "PrepareAttach for an active owned run must reuse its existing proxy lease instead of duplicating"
+    );
     let prepared_rec = wait_live_record(
         &fx.parent_coord,
         Duration::from_secs(10),
@@ -900,6 +931,10 @@ async fn e2e_ssh_subagent_full_lifecycle_proxy_live_discovery_and_saved_revive()
     )
     .await;
     assert_eq!(p_attach_hello["session_id"].as_str(), Some(child_sid.as_str()));
+    assert_eq!(
+        p_attach_hello["instance_id"].as_str(),
+        Some(remote_child_iid.as_str())
+    );
     drop(p_attach_ws);
 
     // 9. Release remote child gate -> phase 1 yields -> parent steers with message_session -> phase 2 terminates!
@@ -989,7 +1024,46 @@ async fn e2e_ssh_subagent_full_lifecycle_proxy_live_discovery_and_saved_revive()
     )
     .await;
     assert_eq!(rev_hello["session_id"].as_str(), Some(child_sid.as_str()));
+    let revived_upstream_iid = rev_hello["instance_id"]
+        .as_str()
+        .expect("revived upstream hello.instance_id")
+        .to_string();
+    assert_eq!(
+        revived_lease["metadata"]["expected_hello_instance_id"].as_str(),
+        Some(revived_upstream_iid.as_str()),
+        "revived proxy lease must set expected_hello_instance_id to upstream hello.instance_id"
+    );
     drop(rev_ws);
+
+    // 14. Exercise idempotent `prepare_attach` on the non-run revived remote session -> MUST reuse `revived_iid`!
+    send_control(
+        &mut pws,
+        json!({
+            "type": "prepare_attach",
+            "provider": "ssh",
+            "session_id": child_sid,
+            "instance_id": revived_upstream_iid
+        }),
+    )
+    .await;
+    let idem_attach = wait_ws_frame(
+        &mut pws,
+        Duration::from_secs(10),
+        "idempotent prepare_attach reuses revived proxy",
+        |v| {
+            v["type"] == "state"
+                && v["key"] == "core.attach"
+                && v["value"]["session_id"] == child_sid
+        },
+    )
+    .await;
+    assert_eq!(
+        idem_attach["value"]["instance_id"].as_str(),
+        Some(revived_iid.as_str()),
+        "repeated PrepareAttach for same (session_id, remote_instance_id) must reuse cached active_proxies lease; proxy_iid={proxy_iid}, revived_iid={revived_iid}, revived_upstream_iid={revived_upstream_iid}, parent_records={:?}",
+        read_live_records(&fx.parent_coord)
+    );
+    assert_no_collect_faults(&ready_path);
 
     // Cleanly shut down revived remote server & parent.
     send_control(&mut pws, json!({ "type": "shutdown" })).await;
@@ -1065,6 +1139,7 @@ async fn e2e_ssh_subagent_survives_parent_reload_via_reconcile_adopt_op() {
     .await;
     let child_pid = remote_child["pid"].as_u64().unwrap();
     let child_sid = remote_child["session_id"].as_str().unwrap().to_string();
+    let remote_child_iid = remote_child["instance_id"].as_str().unwrap().to_string();
     let pre_reload_proxy = wait_live_record(
         &fx.parent_coord,
         Duration::from_secs(15),
@@ -1095,11 +1170,12 @@ async fn e2e_ssh_subagent_survives_parent_reload_via_reconcile_adopt_op() {
     })
     .await;
 
-    // Verify a fresh post-reload local proxy lease is published on the NEW IPC driver and works LIVE!
+    // Verify a fresh post-reload local proxy lease is ROTATED on the NEW IPC driver with
+    // `reload_previous_instance_id`, `expected_hello_instance_id`, and predecessor tombstone!
     let post_reload_proxy = wait_live_record(
         &fx.parent_coord,
         Duration::from_secs(15),
-        "post-reload refreshed local proxy lease",
+        "post-reload rotated local proxy lease",
         |r| {
             r["session_id"].as_str() == Some(child_sid.as_str())
                 && r["instance_id"]
@@ -1109,13 +1185,49 @@ async fn e2e_ssh_subagent_survives_parent_reload_via_reconcile_adopt_op() {
         },
     )
     .await;
+    let post_reload_proxy_iid = post_reload_proxy["instance_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        post_reload_proxy["metadata"]["reload_previous_instance_id"].as_str(),
+        Some(pre_reload_proxy_iid.as_str()),
+        "PipelineReloaded must refresh proxy lease via Rotate stamping reload_previous_instance_id: {post_reload_proxy}"
+    );
+    assert_eq!(
+        post_reload_proxy["metadata"]["expected_hello_instance_id"].as_str(),
+        Some(remote_child_iid.as_str()),
+        "rotated proxy lease must preserve expected_hello_instance_id"
+    );
+    let retired_pre_proxy = wait_live_record(
+        &fx.parent_coord,
+        Duration::from_secs(10),
+        "pre-reload proxy tombstone",
+        |r| {
+            r["instance_id"].as_str() == Some(pre_reload_proxy_iid.as_str())
+                && r["status"].as_str() == Some("stopped")
+        },
+    )
+    .await;
+    assert_eq!(
+        retired_pre_proxy["metadata"]["stop_reason"].as_str(),
+        Some("reload"),
+        "rotated predecessor proxy must record stop_reason = reload: {retired_pre_proxy}"
+    );
+    assert_eq!(
+        retired_pre_proxy["metadata"]["successor_instance_id"].as_str(),
+        Some(post_reload_proxy_iid.as_str()),
+        "rotated predecessor proxy must record successor_instance_id: {retired_pre_proxy}"
+    );
     let (post_ws, post_hello) = connect_ws(
         post_reload_proxy["websocket_url"].as_str().unwrap(),
         post_reload_proxy["auth_token"].as_str(),
     )
     .await;
     assert_eq!(post_hello["session_id"].as_str(), Some(child_sid.as_str()));
+    assert_eq!(
+        post_hello["instance_id"].as_str(),
+        Some(remote_child_iid.as_str())
+    );
     drop(post_ws);
+    assert_no_collect_faults(&ready_path);
 
     // Release remote child gate -> reconciled driver (via `adopt_op`) MUST deliver terminal outcome!
     child_gate.notify_waiters();
@@ -1609,6 +1721,9 @@ async fn e2e_ssh_real_ssh_wrapper_mode_and_saved_catalog_delete() {
                     arguments_json: json!({ "summary": "REAL_SSH_PATH_OK" }).to_string(),
                 }]);
             }
+            if txt.contains("PERSIST_LOCAL_VICTIM") {
+                return MockTurn::Text(String::from("LOCAL_VICTIM_PERSISTED"));
+            }
             if txt.contains("REAL_SSH_PATH_OK") {
                 return MockTurn::Text(String::from("PARENT_CONFIRMS_REAL_SSH_PATH"));
             }
@@ -1713,6 +1828,132 @@ async fn e2e_ssh_real_ssh_wrapper_mode_and_saved_catalog_delete() {
         },
     )
     .await;
+
+    // 5. Verify `/session delete <local-id>` SUCCEEDS while the SSH plugin is mounted!
+    //    (Proves SSH plugin emits `SessionCatalogReplyBody::NotFound` on clean misses so WP 6's
+    //     fail-closed `DeleteResolve` lets deleting a local saved session succeed!)
+    let (mut victim_proc, victim_ready_path) =
+        fx.spawn_parent_with_args(&mock_url, "victim-local-ready.json", &["--no-plugins"]);
+    let victim_ready = wait_ready_file(&victim_ready_path, Duration::from_secs(20)).await;
+    let victim_sid = victim_ready["session_id"].as_str().unwrap().to_string();
+    let victim_ws_url = victim_ready["websocket_url"].as_str().unwrap().to_string();
+    let victim_iid = victim_ready["instance_id"].as_str().unwrap().to_string();
+    let victim_live = wait_live_record(&fx.parent_coord, Duration::from_secs(10), "victim live", |r| {
+        r["instance_id"].as_str() == Some(victim_iid.as_str())
+    })
+    .await;
+    let (mut vws, _) = connect_ws(&victim_ws_url, victim_live["auth_token"].as_str()).await;
+    subscribe_all(&mut vws).await;
+    send_user_text(&mut vws, "PERSIST_LOCAL_VICTIM").await;
+    wait_ws_frame(
+        &mut vws,
+        Duration::from_secs(15),
+        "victim session persists reply",
+        |v| v.to_string().contains("LOCAL_VICTIM_PERSISTED"),
+    )
+    .await;
+    send_control(&mut vws, json!({ "type": "shutdown" })).await;
+    drop(vws);
+    wait_live_record(&fx.parent_coord, Duration::from_secs(10), "victim stopped", |r| {
+        r["instance_id"].as_str() == Some(victim_iid.as_str()) && r["status"].as_str() == Some("stopped")
+    })
+    .await;
+    let _ = victim_proc.0.wait();
+
+    send_slash_command(&mut pws, &format!("/session delete {victim_sid}")).await;
+    wait_ws_frame(
+        &mut pws,
+        Duration::from_secs(15),
+        "local session delete succeeds with ssh plugin mounted",
+        |v| {
+            v["type"] == "state"
+                && v["key"] == "core.status"
+                && v["value"]["notice"]
+                    .as_str()
+                    .is_some_and(|n| n.to_ascii_lowercase().contains("deleted") && n.contains(&victim_sid))
+        },
+    )
+    .await;
+    assert_no_collect_faults(&ready_path);
+
+    send_control(&mut pws, json!({ "type": "shutdown" })).await;
+}
+
+// =========================================================================
+// Test 10: ValidateSetting accepts `sessions.default_durable_placement = "ssh"`
+//          and routes omitted-placement `launch_session` to remote SSH host!
+// =========================================================================
+
+#[tokio::test]
+async fn e2e_ssh_validate_setting_default_durable_placement_routes_to_ssh() {
+    let mock_url = start_mock_llm(Arc::new(move |body: Value| {
+        Box::pin(async move {
+            let txt = body.to_string();
+            if is_subagent_prompt(&body) {
+                return MockTurn::ToolCalls(vec![MockToolCall {
+                    id: String::from("call_def_fin"),
+                    name: String::from("finish"),
+                    arguments_json: json!({ "summary": "DEFAULT_SSH_PLACEMENT_OK" }).to_string(),
+                }]);
+            }
+            if txt.contains("DEFAULT_SSH_PLACEMENT_OK") {
+                return MockTurn::Text(String::from("PARENT_CONFIRMS_DEFAULT_SSH"));
+            }
+            if txt.contains("call_launch_default") {
+                return MockTurn::Text(String::from("Launched subagent with default placement..."));
+            }
+            // Deliberately OMIT `placement` so `sessions.default_durable_placement = "ssh"`
+            // (applied via ManagedStart `SetSetting` -> `ValidateSetting`) drives routing!
+            MockTurn::ToolCalls(vec![MockToolCall {
+                id: String::from("call_launch_default"),
+                name: String::from("launch_session"),
+                arguments_json: json!({
+                    "kind": "subagent",
+                    "prompt": "Run using validated sessions.default_durable_placement = ssh",
+                    "params": { "lifecycle": "terminate" }
+                })
+                .to_string(),
+            }])
+        })
+    }))
+    .await;
+
+    let fx = EnvFixture::new("default-placement-ssh", &mock_url);
+
+    // 1. Verify `--config-set sessions.default_durable_placement=ssh` on `default` mode with
+    //    omitted `placement` in `launch_session` routes cleanly to the remote SSH host!
+    let (_parent, ready_path) = fx.spawn_parent_with_args(
+        &mock_url,
+        "default-ssh-ready.json",
+        &["--config-set", "sessions.default_durable_placement=ssh"],
+    );
+    let ready = wait_ready_file(&ready_path, Duration::from_secs(20)).await;
+    let parent_ws_url = ready["websocket_url"].as_str().unwrap().to_string();
+    let parent_iid = ready["instance_id"].as_str().unwrap().to_string();
+    let parent_live = wait_live_record(&fx.parent_coord, Duration::from_secs(10), "parent live", |r| {
+        r["instance_id"].as_str() == Some(parent_iid.as_str())
+    })
+    .await;
+    let (mut pws, _) = connect_ws(&parent_ws_url, parent_live["auth_token"].as_str()).await;
+    subscribe_all(&mut pws).await;
+    send_user_text(&mut pws, "Launch a subagent using default durable placement").await;
+
+    // The subagent launched with OMITTED placement MUST land on the REMOTE SSH host!
+    wait_live_record(
+        &fx.remote_coord,
+        Duration::from_secs(20),
+        "remote child spawned via default_durable_placement=ssh",
+        |r| r["kind"].as_str() == Some("subagent"),
+    )
+    .await;
+    wait_ws_frame(
+        &mut pws,
+        Duration::from_secs(25),
+        "parent confirms default ssh subagent finished",
+        |v| v.to_string().contains("PARENT_CONFIRMS_DEFAULT_SSH"),
+    )
+    .await;
+    assert_no_collect_faults(&ready_path);
 
     send_control(&mut pws, json!({ "type": "shutdown" })).await;
 }
