@@ -42,9 +42,20 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-const AZO_BIN: &str =
-    "/Users/bjohnson361/repos/azo-rs-worktrees/extensible-session-placement/target/debug/azo";
-const PLUGIN_DIR: &str = "/Users/bjohnson361/repos/azo-plugin-ssh-placement";
+fn azo_bin() -> String {
+    std::env::var("AZO_TEST_BIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| String::from("azo"))
+}
+
+fn plugin_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("ssh-placement-driver lives under <plugin>/crates/ssh-placement-driver")
+        .to_path_buf()
+}
 
 struct DirGuard(PathBuf);
 impl DirGuard {
@@ -263,10 +274,10 @@ impl EnvFixture {
         }
         let plugin_cfg_path = root.join("ssh-placement-test.json");
         let cfg = json!({
-            "target": "bjohnson@fomalhaut.local",
+            "target": "mockuser@mockhost.example",
             "ssh_bin": "ssh",
             "ssh_args": ["-o", "BatchMode=yes"],
-            "remote_azo_bin": AZO_BIN,
+            "remote_azo_bin": azo_bin(),
             "remote_azo_home": remote_home,
             "remote_workdir": remote_workdir,
             "remote_project": "ssh-e2e-proj",
@@ -309,11 +320,11 @@ impl EnvFixture {
         let _ = fs::remove_file(&ready_file);
         let stderr_log =
             fs::File::create(self._guard.path().join(format!("{ready_name}.stderr.log"))).unwrap();
-        let mut cmd = Command::new(AZO_BIN);
+        let mut cmd = Command::new(azo_bin());
         cmd.arg("--server")
             .arg("--no-tmux")
             .arg("--plugin")
-            .arg(PLUGIN_DIR)
+            .arg(plugin_dir())
             .arg("--state-root")
             .arg(&self.parent_home)
             .arg("--store-root")
@@ -446,10 +457,10 @@ sys.exit(proc.returncode)
             fs::set_permissions(&ssh_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let cfg = json!({
-            "target": "mockuser@mockhost.local",
+            "target": "mockuser@mockhost.example",
             "ssh_bin": ssh_wrapper,
             "ssh_args": ["-o", "BatchMode=yes"],
-            "remote_azo_bin": AZO_BIN,
+            "remote_azo_bin": azo_bin(),
             "remote_azo_home": fx._remote_home,
             "remote_workdir": fx.remote_workdir,
             "remote_project": "ssh-e2e-proj",
