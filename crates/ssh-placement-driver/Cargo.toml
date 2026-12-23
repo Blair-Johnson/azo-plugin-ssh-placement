@@ -9,7 +9,7 @@ name = "azo-ssh-placement-driver"
 path = "src/main.rs"
 
 [dependencies]
-azo-driver-sdk = { path = "../../../azo-rs/sdk/azo-driver-sdk" }
+azo-driver-sdk = "0.1"
 base64 = "0.22"
 bytes = "1"
 futures-util = "0.3"
