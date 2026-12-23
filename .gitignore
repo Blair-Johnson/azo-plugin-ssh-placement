@@ -1,5 +1,7 @@
 /target
 /crates/*/target
 /Cargo.lock
+/bin/
+/*.wasm
 *.log
 .DS_Store
