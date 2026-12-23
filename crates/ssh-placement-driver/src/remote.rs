@@ -860,10 +860,36 @@ fn read_local_shim_saved_sessions(state_root: &Path, project: &str) -> Vec<Remot
 /// Ephemeral LLM reverse-proxy config layered via `--config` when spawning a remote child.
 #[derive(Clone, Debug)]
 pub struct ChildLlmProxyLaunch {
-    pub config_json: Value,
-    pub token: String,
-    pub remote_port: u16,
-    pub hybrid_fallback: Option<(String, Value)>,
+    pub config_json: Option<Value>,
+    pub token: Option<String>,
+    pub remote_port: Option<u16>,
+    /// Explicit `llm.profile` override applied via `ms.managed.start` bootstrap:
+    /// `Some(Some("parent/..."))` selects a proxied profile; `Some(None)` clears inherited
+    /// parent profile so the remote host uses its own `default_model` (`remote_native` mode).
+    pub bootstrap_llm_profile: Option<Option<String>>,
+    /// In `hybrid` mode: `(native_profile_id, api, parent_proxy_profile_id)`.
+    pub hybrid_fallback: Option<(String, String, String)>,
+}
+
+fn managed_start_llm_profile_envelope(profile: Option<&str>) -> Value {
+    let setting_val = match profile {
+        Some(p) => json!({ "type": "str", "v": p }),
+        None => Value::Null,
+    };
+    let payload = json!({
+        "epoch": 1,
+        "session_settings": {
+            "llm.profile": setting_val,
+        }
+    });
+    let payload_b64 = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        serde_json::to_vec(&payload).unwrap_or_default(),
+    );
+    json!({
+        "kind": "ms.managed.start",
+        "payload_base64": payload_b64,
+    })
 }
 
 fn remote_local_shim_has_native_profile(remote_home: &Path, profile_id: &str) -> bool {
@@ -921,12 +947,32 @@ pub async fn launch_remote_managed_child(
         let _ = std::fs::remove_file(&ready_path);
         let _ = std::fs::remove_file(&ctrl_sock_path);
 
+        let mut effective_bootstrap = bootstrap.clone();
+        if let Some(lp) = llm_proxy {
+            let chosen_profile: Option<Option<String>> = if let Some(ref explicit) =
+                lp.bootstrap_llm_profile
+            {
+                Some(explicit.clone())
+            } else if let Some((ref native_id, _, ref namespaced_id)) = lp.hybrid_fallback
+                && !remote_local_shim_has_native_profile(&remote_home, native_id)
+            {
+                Some(Some(namespaced_id.clone()))
+            } else {
+                None
+            };
+            if let Some(prof_opt) = chosen_profile
+                && let Some(arr) = effective_bootstrap.as_array_mut()
+            {
+                arr.push(managed_start_llm_profile_envelope(prof_opt.as_deref()));
+            }
+        }
+
         let spec = json!({
             "session_id": child_session_id,
             "init": session_init,
             "created_by": parent_session_id,
             "active_owner": owner,
-            "bootstrap": bootstrap,
+            "bootstrap": effective_bootstrap,
             "cancel_immediately": false,
             "control_socket_path": ctrl_sock_path,
             "ready_file_path": ready_path,
@@ -944,30 +990,14 @@ pub async fn launch_remote_managed_child(
         let stderr_log = std::fs::File::create(run_dir.join("child.stderr.log"))
             .map_err(|e| format!("create child stderr log: {e}"))?;
 
-        let proxy_cfg_path = if let Some(lp) = llm_proxy {
-            let mut cfg_val = lp.config_json.clone();
-            if let Some((ref active_id, ref fallback_obj)) = lp.hybrid_fallback
-                && !remote_local_shim_has_native_profile(&remote_home, active_id)
-                && let Some(root) = cfg_val.as_object_mut()
-            {
-                let profiles = root
-                    .entry(String::from("profiles"))
-                    .or_insert_with(|| json!({}));
-                if let Some(pm) = profiles.as_object_mut() {
-                    pm.insert(active_id.clone(), fallback_obj.clone());
-                }
-                let settings = root
-                    .entry(String::from("settings"))
-                    .or_insert_with(|| json!({}));
-                if let Some(sm) = settings.as_object_mut() {
-                    sm.insert(String::from("llm.profile"), Value::String(active_id.clone()));
-                }
-            }
+        let proxy_cfg_path = if let Some(lp) = llm_proxy
+            && let (Some(cfg_val), Some(tok)) = (&lp.config_json, &lp.token)
+        {
             let p = run_dir.join("proxy-models.json");
-            let bytes = serde_json::to_vec_pretty(&cfg_val)
+            let bytes = serde_json::to_vec_pretty(cfg_val)
                 .map_err(|e| format!("encode proxy-models.json: {e}"))?;
             write_private_file(&p, &bytes)?;
-            Some((p, lp.token.clone()))
+            Some((p, tok.clone()))
         } else {
             None
         };
@@ -1093,12 +1123,20 @@ pub async fn launch_remote_managed_child(
         String::from("\"$HOME\"")
     };
 
+    let mut effective_bootstrap = bootstrap.clone();
+    if let Some(lp) = llm_proxy
+        && let Some(ref prof_opt) = lp.bootstrap_llm_profile
+        && let Some(arr) = effective_bootstrap.as_array_mut()
+    {
+        arr.push(managed_start_llm_profile_envelope(prof_opt.as_deref()));
+    }
+
     let spec_template = json!({
         "session_id": child_session_id,
         "init": session_init,
         "created_by": parent_session_id,
         "active_owner": owner,
-        "bootstrap": bootstrap,
+        "bootstrap": effective_bootstrap,
         "cancel_immediately": false,
         "control_socket_path": "__CTRL_SOCK__",
         "ready_file_path": "__READY_FILE__",
@@ -1118,38 +1156,48 @@ pub async fn launch_remote_managed_child(
     }
     let mut proxy_setup_block = String::new();
     let mut proxy_cli_arg = String::new();
-    if let Some(lp) = llm_proxy {
+    if let Some(lp) = llm_proxy
+        && let (Some(cfg_val), Some(tok), Some(rport)) =
+            (&lp.config_json, &lp.token, lp.remote_port)
+    {
         let cfg_b64 = base64::Engine::encode(
             &base64::engine::general_purpose::STANDARD,
-            serde_json::to_vec(&lp.config_json)
+            serde_json::to_vec(cfg_val)
                 .map_err(|e| format!("encode proxy config: {e}"))?,
         );
         let hybrid_b64 = match &lp.hybrid_fallback {
-            Some((id, obj)) => base64::Engine::encode(
+            Some((native_id, api, namespaced_id)) => base64::Engine::encode(
                 &base64::engine::general_purpose::STANDARD,
-                serde_json::to_vec(&json!({ "id": id, "profile": obj }))
-                    .map_err(|e| format!("encode hybrid fallback: {e}"))?,
+                serde_json::to_vec(&json!({
+                    "native_id": native_id,
+                    "api": api,
+                    "namespaced_id": namespaced_id,
+                }))
+                .map_err(|e| format!("encode hybrid fallback: {e}"))?,
             ),
             None => String::new(),
         };
         env_prefix.push_str(&format!(
             "{}={} ",
             crate::llm_proxy::PROXY_TOKEN_ENV_VAR,
-            shell_quote(&lp.token)
+            shell_quote(tok)
         ));
         proxy_cli_arg = String::from(" --config \"$RDIR/proxy-models.json\"");
         proxy_setup_block = format!(
             r#"PROXY_CFG="$RDIR/proxy-models.json"
 rm -f "$PROXY_CFG"
-python3 - "$PROXY_CFG" "$RHOME" "{cfg_b64}" "{hybrid_b64}" "{rport}" <<'PYEOF'
+python3 - "$PROXY_CFG" "$SPEC" "$RHOME" "{cfg_b64}" "{hybrid_b64}" "{rport}" <<'PYEOF'
 import base64, json, os, socket, sys, time
-out_path, rhome, cfg_b64, hybrid_b64, rport = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
+out_path, spec_path, rhome, cfg_b64, hybrid_b64, rport = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], int(sys.argv[6])
 cfg = json.loads(base64.b64decode(cfg_b64))
+fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as f:
+    json.dump(cfg, f)
 if hybrid_b64:
     hb = json.loads(base64.b64decode(hybrid_b64))
-    pid = hb["id"]
-    prof = hb["profile"]
-    api = (prof.get("api") or "").strip()
+    pid = hb["native_id"]
+    api = (hb.get("api") or "").strip()
+    namespaced = hb["namespaced_id"]
     models_yaml = os.path.join(rhome, "config", "models.yaml")
     has_profile = False
     try:
@@ -1166,11 +1214,12 @@ if hybrid_b64:
     elif api in ("openai", "openai_responses", "openai_compat", "chat_completions"):
         has_key = bool(os.environ.get("OPENAI_API_KEY"))
     if not (has_profile and has_key):
-        cfg.setdefault("profiles", {{}})[pid] = prof
-        cfg.setdefault("settings", {{}})["llm.profile"] = pid
-fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-with os.fdopen(fd, "w") as f:
-    json.dump(cfg, f)
+        spec = json.load(open(spec_path))
+        ms_payload = json.dumps({{"epoch": 1, "session_settings": {{"llm.profile": {{"type": "str", "v": namespaced}}}}}}).encode()
+        spec.setdefault("bootstrap", []).append({{"kind": "ms.managed.start", "payload_base64": base64.b64encode(ms_payload).decode()}})
+        fd2 = os.open(spec_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd2, "w") as f2:
+            json.dump(spec, f2)
 deadline = time.monotonic() + 3.0
 while time.monotonic() < deadline:
     try:
@@ -1181,7 +1230,6 @@ while time.monotonic() < deadline:
         time.sleep(0.05)
 PYEOF
 "#,
-            rport = lp.remote_port,
         );
     }
     let extra_args: String = cfg

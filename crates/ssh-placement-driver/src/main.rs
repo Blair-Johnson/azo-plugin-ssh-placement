@@ -197,19 +197,31 @@ impl SshPlacementDriver {
         snap: &ParentLlmSnapshot,
     ) -> Option<(
         ChildLlmProxyLaunch,
-        String,
-        u16,
+        Option<String>,
+        Option<u16>,
         BTreeMap<String, LlmProxyRoute>,
     )> {
-        if snap.mode.trim() == "remote_native" {
-            return None;
-        }
         if cfg
             .remote_extra_args
             .iter()
             .any(|a| a == "--endpoint" || a.starts_with("--endpoint="))
         {
             return None;
+        }
+        if snap.mode.trim() == "remote_native" {
+            // Clear inherited parent `llm.profile` so the remote host uses its own `default_model`.
+            return Some((
+                ChildLlmProxyLaunch {
+                    config_json: None,
+                    token: None,
+                    remote_port: None,
+                    bootstrap_llm_profile: Some(None),
+                    hybrid_fallback: None,
+                },
+                None,
+                None,
+                BTreeMap::new(),
+            ));
         }
         let server = self.ensure_llm_proxy().await.ok()?;
         let local_port = server.port();
@@ -244,12 +256,13 @@ impl SshPlacementDriver {
         }
 
         let launch = ChildLlmProxyLaunch {
-            config_json: built.config_json,
-            token: token.clone(),
-            remote_port,
+            config_json: Some(built.config_json),
+            token: Some(token.clone()),
+            remote_port: Some(remote_port),
+            bootstrap_llm_profile: built.override_llm_profile.map(Some),
             hybrid_fallback: built.hybrid_fallback,
         };
-        Some((launch, token, remote_port, built.routes))
+        Some((launch, Some(token), Some(remote_port), built.routes))
     }
 
     fn find_child_by_op_or_session(
@@ -563,9 +576,7 @@ impl SshPlacementDriver {
             None => None,
         };
         let (llm_launch_ref, llm_token, llm_remote_port, llm_routes) = match prepared_llm {
-            Some((launch, tok, rport, routes)) => {
-                (Some(launch), Some(tok), Some(rport), routes)
-            }
+            Some((launch, tok, rport, routes)) => (Some(launch), tok, rport, routes),
             None => (None, None, None, BTreeMap::new()),
         };
 
@@ -1262,8 +1273,8 @@ impl IpcDriverHandler for SshPlacementDriver {
                     };
                     let restored_llm_launch = match restored_llm {
                         Some((launch, tok, rport, routes)) => {
-                            handle.llm_token = Some(tok);
-                            handle.llm_remote_port = Some(rport);
+                            handle.llm_token = tok;
+                            handle.llm_remote_port = rport;
                             handle.llm_routes = routes;
                             Some(launch)
                         }

@@ -564,13 +564,16 @@ fn build_proxied_profile_json(p: &Value, proxy_port: u16, slug: &str) -> Option<
 }
 
 pub struct BuiltProxyConfig {
-    /// `--config` JSON payload for the remote child (contains `profiles` and optional `settings`).
+    /// `--config` JSON payload for the remote child (strictly `parent/*` profiles — never shadows remote-native profile names).
     pub config_json: Value,
     /// Route table to register on the local `LlmProxyServer`.
     pub routes: BTreeMap<String, LlmProxyRoute>,
-    /// In `hybrid` mode, optional `(active_profile_id, proxy_profile_obj)` to inject ONLY if
-    /// the remote host lacks that profile or its required credentials.
-    pub hybrid_fallback: Option<(String, Value)>,
+    /// Target `llm.profile` session override to apply via `ms.managed.start` bootstrap (`Some("parent/<id>")` in `parent_proxy` mode).
+    pub override_llm_profile: Option<String>,
+    /// In `hybrid` mode, `(native_profile_id, api, parent_proxy_profile_id)`: if the remote host
+    /// lacks `native_profile_id` or its required API key, select `parent_proxy_profile_id` via
+    /// `ms.managed.start` without shadowing `native_profile_id`.
+    pub hybrid_fallback: Option<(String, String, String)>,
 }
 
 /// Build the ephemeral `--config` JSON + local route table from a `ParentLlmSnapshot`.
@@ -585,7 +588,7 @@ pub fn build_child_proxy_config(
 
     let mut profiles_map = serde_json::Map::new();
     let mut routes = BTreeMap::new();
-    let mut active_proxy_entry: Option<(String, Value)> = None;
+    let mut active_match: Option<(String, String, String)> = None; // (native_id, api, namespaced_id)
     let active_id = snap
         .active_profile
         .as_deref()
@@ -604,16 +607,17 @@ pub fn build_child_proxy_config(
         else {
             continue;
         };
+        let api = route.api.clone();
         routes.insert(slug, route);
         let namespaced = format!("parent/{pid}");
-        profiles_map.insert(namespaced, proxied_obj.clone());
+        profiles_map.insert(namespaced.clone(), proxied_obj);
         if active_id == Some(pid) {
-            active_proxy_entry = Some((pid.to_string(), proxied_obj));
+            active_match = Some((pid.to_string(), api, namespaced));
         }
     }
 
     // Fallback when parent runs with raw `--api`/`--model`/`--endpoint` instead of a named profile.
-    if active_proxy_entry.is_none()
+    if active_match.is_none()
         && let (Some(api), Some(model)) = (
             snap.fallback_api.as_deref().map(str::trim).filter(|s| !s.is_empty()),
             snap.fallback_model.as_deref().map(str::trim).filter(|s| !s.is_empty()),
@@ -623,21 +627,17 @@ pub fn build_child_proxy_config(
             "api": api,
             "endpoint": snap.fallback_endpoint.as_deref().unwrap_or(""),
             "model": model,
-            "auth": if snap.fallback_endpoint.as_deref().unwrap_or("").contains("127.0.0.1")
-                || snap.fallback_endpoint.as_deref().unwrap_or("").contains("localhost")
-            {
-                Value::Null
-            } else {
-                Value::Null
-            }
+            "auth": Value::Null,
         });
         let slug = String::from("_parent_active");
         if let Some((proxied_obj, route)) =
             build_proxied_profile_json(&fallback_profile, remote_proxy_port, &slug)
         {
+            let route_api = route.api.clone();
             routes.insert(slug, route);
-            profiles_map.insert(String::from("parent/default"), proxied_obj.clone());
-            active_proxy_entry = Some((String::from("parent/default"), proxied_obj));
+            let namespaced = String::from("parent/default");
+            profiles_map.insert(namespaced.clone(), proxied_obj);
+            active_match = Some((namespaced.clone(), route_api, namespaced));
         }
     }
 
@@ -645,27 +645,23 @@ pub fn build_child_proxy_config(
         return None;
     }
 
-    let mut settings_map = serde_json::Map::new();
+    let mut override_llm_profile = None;
     let mut hybrid_fallback = None;
     if mode == "hybrid" {
-        hybrid_fallback = active_proxy_entry;
-    } else if let Some((active_name, active_obj)) = active_proxy_entry {
-        // `parent_proxy` mode: also bind the inherited profile name so `child.rs`'s inherited
-        // `llm.profile` resolves straight through the parent proxy while leaving all other
-        // remote-native profiles untouched in `/model`.
-        profiles_map.insert(active_name.clone(), active_obj);
-        settings_map.insert(String::from("llm.profile"), Value::String(active_name));
+        hybrid_fallback = active_match;
+    } else if let Some((_, _, namespaced)) = active_match {
+        // `parent_proxy` mode: select `parent/<active>` explicitly via `ms.managed.start`
+        // bootstrap without ever shadowing unprefixed remote-native profile names.
+        override_llm_profile = Some(namespaced);
     }
 
     let mut root = serde_json::Map::new();
     root.insert(String::from("profiles"), Value::Object(profiles_map));
-    if !settings_map.is_empty() {
-        root.insert(String::from("settings"), Value::Object(settings_map));
-    }
 
     Some(BuiltProxyConfig {
         config_json: Value::Object(root),
         routes,
+        override_llm_profile,
         hybrid_fallback,
     })
 }
