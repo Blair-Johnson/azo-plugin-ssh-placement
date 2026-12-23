@@ -492,7 +492,6 @@ impl SshPlacementDriver {
             .unwrap_or_default();
         let target = send_req
             .get("session_id")
-            .or_else(|| send_req.get("target"))
             .and_then(Value::as_str)
             .unwrap_or_default();
         let Some(handle) = self.find_child_by_op_or_session("", Some(target)) else {
@@ -824,28 +823,11 @@ impl SshPlacementDriver {
     }
 }
 
-fn trace_log(msg: &str) {
-    if let Ok(path) = std::env::var("AZO_SSH_DRIVER_TRACE")
-        && !path.is_empty()
-    {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-            let _ = writeln!(f, "[pid={}] {msg}", std::process::id());
-        }
-    }
-}
-
 impl IpcDriverHandler for SshPlacementDriver {
     fn initialize(&self, ctx: DriverContext) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             let cfg = SshConfig::load(&ctx.config_dir);
             let persisted = Self::load_persisted_handles(&ctx);
-            trace_log(&format!(
-                "initialize sid={} local_root={} persisted={}",
-                ctx.session_id,
-                ctx.local_root.display(),
-                persisted.len()
-            ));
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.cfg = cfg;
             st.children_by_session = persisted;
@@ -921,7 +903,6 @@ impl IpcDriverHandler for SshPlacementDriver {
             };
 
             let mut results = Vec::with_capacity(ops.len());
-            trace_log(&format!("reconcile called ops={:?}", ops));
             for rop in ops {
                 if rop.effect_id != EFF_RUN_CHILD {
                     results.push((rop.op_id, ReconcileStatus::Terminal(OpOutcome::Interrupted)));
@@ -954,7 +935,6 @@ impl IpcDriverHandler for SshPlacementDriver {
 
                 // Probe liveness with `CtrlRequest::Ping` (fast path for `/reload`!).
                 let ping_res = send_ctrl_rpc(Path::new(&handle.local_ctrl_sock), &json!({ "op": "ping" })).await;
-                trace_log(&format!("reconcile op={} sock={} ping_res={:?}", rop.op_id, handle.local_ctrl_sock, ping_res));
                 let mut alive = ping_res
                     .is_ok_and(|r| r.get("kind").and_then(Value::as_str) == Some("pong"));
 
@@ -1084,7 +1064,6 @@ impl IpcDriverHandler for SshPlacementDriver {
                 (children, clear, tunnels, proxies)
             };
 
-            trace_log(&format!("close_with_reason mode={mode:?} reason={reason:?} children={}", children_to_stop.len()));
             if reason == CloseReason::Shutdown {
                 for h in children_to_stop {
                     let req = match mode {
@@ -1098,12 +1077,11 @@ impl IpcDriverHandler for SshPlacementDriver {
                             "deadline_ms": 5000,
                         }),
                     };
-                    let rpc_res = tokio::time::timeout(
+                    let _ = tokio::time::timeout(
                         Duration::from_secs(6),
                         send_ctrl_rpc(Path::new(&h.local_ctrl_sock), &req),
                     )
                     .await;
-                    trace_log(&format!("close rpc sid={} req={req} res={rpc_res:?}", h.session_id));
                 }
                 if clear_handles {
                     this.persist_handles();

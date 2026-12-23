@@ -103,7 +103,7 @@ impl SshConfig {
         Self::default()
     }
 
-    pub fn effective_project<'a>(&'a self, fallback: &'a str) -> &'a str {
+    fn effective_project<'a>(&'a self, fallback: &'a str) -> &'a str {
         if !self.remote_project.trim().is_empty() {
             self.remote_project.trim()
         } else if !fallback.trim().is_empty() {
@@ -113,7 +113,7 @@ impl SshConfig {
         }
     }
 
-    pub fn effective_azo_home(&self, local_fallback_root: &Path) -> PathBuf {
+    fn effective_azo_home(&self, local_fallback_root: &Path) -> PathBuf {
         if !self.remote_azo_home.trim().is_empty() {
             PathBuf::from(self.remote_azo_home.trim())
         } else if self.local_shim_mode {
@@ -123,7 +123,7 @@ impl SshConfig {
         }
     }
 
-    pub fn effective_workdir(&self, remote_home: &Path) -> PathBuf {
+    fn effective_workdir(&self, remote_home: &Path) -> PathBuf {
         if !self.remote_workdir.trim().is_empty() {
             PathBuf::from(self.remote_workdir.trim())
         } else if self.local_shim_mode {
@@ -195,7 +195,6 @@ pub async fn read_ctrl_frame<R: AsyncRead + Unpin>(
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RemoteChildReady {
     pub session_id: String,
-    pub pid: u32,
     pub remote_ctrl_sock: String,
     pub remote_ws_url: String,
     pub remote_auth_token: Option<String>,
@@ -233,7 +232,7 @@ pub struct RemoteLiveEntry {
     pub updated_at_ms: u64,
 }
 
-pub fn shell_quote(s: &str) -> String {
+fn shell_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
     for ch in s.chars() {
@@ -248,8 +247,8 @@ pub fn shell_quote(s: &str) -> String {
 }
 
 /// Convert `DurableSessionInit` JSON (`{ "kind": "fresh"|"fork"|"restore", ... }`) to
-/// `SessionInit` JSON by adding `"persistence": "durable"`.
-pub fn durable_init_to_session_init(init: &Value, child_session_id: &str) -> Value {
+/// `SessionInit` JSON by adding `"persistence": {"kind": "durable"}`.
+fn durable_init_to_session_init(init: &Value, child_session_id: &str) -> Value {
     let mut out = init.clone();
     if let Some(map) = out.as_object_mut() {
         map.insert(String::from("persistence"), json!({ "kind": "durable" }));
@@ -988,7 +987,6 @@ pub async fn launch_remote_managed_child(
             .map_err(|e| format!("read ready.json: {e}"))?;
         let ready_val: Value =
             serde_json::from_str(&raw_ready).map_err(|e| format!("parse ready.json: {e}"))?;
-        let pid = ready_val.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
         let ws_url = ready_val
             .get("websocket_url")
             .and_then(Value::as_str)
@@ -1016,7 +1014,6 @@ pub async fn launch_remote_managed_child(
 
         return Ok(RemoteChildReady {
             session_id: child_session_id.to_string(),
-            pid,
             remote_ctrl_sock: ctrl_sock_path.to_string_lossy().into_owned(),
             remote_ws_url: ws_url,
             remote_auth_token,
@@ -1154,7 +1151,7 @@ PYEOF
     Ok(ready)
 }
 
-pub async fn run_ssh_command(cfg: &SshConfig, target: &str, script: &str) -> Result<String, String> {
+async fn run_ssh_command(cfg: &SshConfig, target: &str, script: &str) -> Result<String, String> {
     let mut child = Command::new(&cfg.ssh_bin)
         .args(&cfg.ssh_args)
         .arg(target)

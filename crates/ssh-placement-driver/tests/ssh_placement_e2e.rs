@@ -1,19 +1,25 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
-//! Full-binary end-to-end stress tests for `azo-plugin-ssh-placement` exercising PRs 1–4 of
+//! Full-binary end-to-end stress tests for `azo-plugin-ssh-placement` exercising PRs 1–7 of
 //! `azo-rs`:
 //! 1. Remote SSH subagent spawn (`placement = "ssh"`), `WIRE_KIND_LOCAL_CWD_INIT`, host-bound
-//!    authenticated WS proxy lease (`LiveRegistryOp::Reserve` -> `Publish` -> `Retire`),
-//!    401 auth rejection on wrong/missing token, `core.live_sessions` + `prepare_attach`,
-//!    steering via `message_session` (`PlacedSessionSendStart`), and clean completion.
-//! 2. Multi-provider saved session catalog (`ssh` + `local`), `/session load ssh:<id>` -> `Revive`
-//!    -> `core.attach { session_id, instance_id }` -> live WS attach to revived remote session.
-//! 3. Survivable op reconciliation across parent `/reload` (`reconcile_meta["session_id"]` +
-//!    `driver/reconcile` + `azo-driver-sdk::adopt_op`).
-//! 4. Parent `Terminate` shutdown tearing down owned remote child and retiring local lease.
-//! 5. Nested local-on-remote grandchild subagent spawned inside a remote SSH subagent, surfaced
-//!    in `core.live_sessions`.
+//!    authenticated dumb-forwarder WS proxy lease (`LiveRegistryOp::Reserve` -> `Publish` ->
+//!    `Retire`) with `expected_hello_instance_id`, 401 auth rejection on wrong/missing token,
+//!    `core.live_sessions` + idempotent `prepare_attach`, steering via `message_session`
+//!    (`PlacedSessionSendStart`), multi-provider saved session catalog (`ssh` + `local`), and
+//!    `/session load ssh:<id>` -> `Revive` -> `core.attach` + idempotent `prepare_attach`.
+//! 2. Survivable op reconciliation across parent `/reload` (`reconcile_meta["session_id"]` +
+//!    `driver/reconcile` + `azo-driver-sdk::adopt_op`) and `LiveRegistryOp::Rotate` lease refresh.
+//! 3. Parent `Terminate` shutdown tearing down owned remote child and retiring local lease.
+//! 4. Nested local-on-remote grandchild subagent spawned inside a remote SSH subagent.
+//! 5. Parent `Leave` shutdown (`ParentSuspendLeave`) + `--resume` restoring the remote child.
+//! 6. Explicit subagent cancellation (`cancel_session`) stopping remote child & retiring lease.
+//! 7. Real SSH mode (`local_shim_mode: false` via mock SSH wrapper), remote catalog delete, and
+//!    local catalog delete with `SessionCatalogReplyBody::NotFound` on clean misses.
+//! 8. `ValidateSetting` accepting `sessions.default_durable_placement = "ssh"` for omitted
+//!    placement launches.
+//! 9. `ReloadGuard` refusing mode switches lacking placement handlers while a remote child runs.
 
 use std::fs;
 use std::future::Future;

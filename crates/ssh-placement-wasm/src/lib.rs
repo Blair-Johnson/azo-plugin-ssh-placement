@@ -17,8 +17,8 @@ use azo_plugin_sdk::catalog::{
     emit_live_reply,
 };
 use azo_plugin_sdk::live_registry::{
-    EFFECT_ID_LIVE_REGISTRY_OP, LeaseLifetime, LiveRegistryReq, LiveRegistryRes, PublishLiveSpec,
-    submit_live_registry, submit_publish, submit_reserve, submit_retire, submit_rotate,
+    EFFECT_ID_LIVE_REGISTRY_OP, LeaseLifetime, LiveRegistryRes, PublishLiveSpec, submit_publish,
+    submit_reserve, submit_retire, submit_rotate,
 };
 use azo_plugin_sdk::placement::{
     PlacedProviderLedger, PlacedRunOutcome, PlacedSendOutcome, PlacementDescriptor,
@@ -38,21 +38,20 @@ use azo_plugin_sdk::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const PLUGIN_SLUG: &str = "azo-plugin-ssh-placement";
-pub const FEATURE_ID: &str = "ssh_placement.plugin";
-pub const COMP_ID: &str = "ssh_placement.provider";
-pub const SLICE_STATE: &str = "ssh_placement.state";
-pub const SLICE_RUNTIME: &str = "ssh_placement.runtime";
+const FEATURE_ID: &str = "ssh_placement.plugin";
+const COMP_ID: &str = "ssh_placement.provider";
+const SLICE_STATE: &str = "ssh_placement.state";
+const SLICE_RUNTIME: &str = "ssh_placement.runtime";
 
-pub const PLACEMENT_SSH: &str = "ssh";
-pub const PROVIDER_SSH: &str = "ssh";
+const PLACEMENT_SSH: &str = "ssh";
+const PROVIDER_SSH: &str = "ssh";
 
-pub const EFF_RUN_CHILD: &str = "ssh_placement.run_child";
-pub const EFF_SEND_CHILD: &str = "ssh_placement.send_child";
-pub const EFF_CATALOG_OP: &str = "ssh_placement.catalog_op";
-pub const EFF_LIVE_OP: &str = "ssh_placement.live_op";
-pub const EFF_PREPARE_PROXY: &str = "ssh_placement.prepare_proxy";
-pub const EFF_RETIRE_PROXY: &str = "ssh_placement.retire_proxy";
+const EFF_RUN_CHILD: &str = "ssh_placement.run_child";
+const EFF_SEND_CHILD: &str = "ssh_placement.send_child";
+const EFF_CATALOG_OP: &str = "ssh_placement.catalog_op";
+const EFF_LIVE_OP: &str = "ssh_placement.live_op";
+const EFF_PREPARE_PROXY: &str = "ssh_placement.prepare_proxy";
+const EFF_RETIRE_PROXY: &str = "ssh_placement.retire_proxy";
 
 struct HandlerMap {
     msg_run_start: i32,
@@ -217,10 +216,6 @@ mod tuple_key_map {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct RunMeta {
     child_session_id: String,
-    #[serde(default = "default_placement")]
-    placement: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    placement_params_json: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     published_instance_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -239,10 +234,6 @@ struct RunMeta {
     reserved_auth_token: Option<String>,
     #[serde(default)]
     proxy_started: bool,
-}
-
-fn default_placement() -> String {
-    String::from(PLACEMENT_SSH)
 }
 
 fn default_subagent_kind() -> String {
@@ -288,8 +279,6 @@ struct PendingLeaseFlow {
     remote_auth_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reserved_instance_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    reserved_auth_token: Option<String>,
     /// Previous published `plug-*` instance ID when refreshing an existing lease across
     /// `PipelineReloaded` via `LiveRegistryReq::Rotate`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -699,8 +688,8 @@ pub extern "C" fn azo_on_message(comp_idx: i32, msg_idx: i32, input_len: i32) ->
         let mut rt = RuntimeState::default();
 
         for (&run_id, meta) in st.run_meta.iter_mut() {
-            // Switch lease refresh from Retire+Publish to `Reserve -> PrepareProxy -> Rotate`
-            // so attached `azo-tui` clients get a clean `reload_previous_instance_id` tombstone.
+            // Refresh run proxy lease via `Reserve -> PrepareProxy -> Rotate` so attached
+            // `azo-tui` clients receive a clean `reload_previous_instance_id` tombstone.
             let old_iid = meta.published_instance_id.clone();
             meta.reserved_instance_id = None;
             meta.reserved_auth_token = None;
@@ -722,7 +711,6 @@ pub extern "C" fn azo_on_message(comp_idx: i32, msg_idx: i32, input_len: i32) ->
                                 remote_ws_url: Some(ws_url.clone()),
                                 remote_auth_token: meta.remote_auth_token.clone(),
                                 reserved_instance_id: None,
-                                reserved_auth_token: None,
                                 rotate_from_instance_id: old_iid,
                                 pending_spec: None,
                             },
@@ -853,8 +841,6 @@ fn handle_run_start(raw: &[u8]) -> i32 {
         run_id,
         RunMeta {
             child_session_id: child_sid.clone(),
-            placement: placement.to_string(),
-            placement_params_json: payload.placement_params_json,
             remote_kind: String::from("subagent"),
             ..RunMeta::default()
         },
@@ -879,7 +865,6 @@ fn handle_run_start(raw: &[u8]) -> i32 {
                 remote_ws_url: None,
                 remote_auth_token: None,
                 reserved_instance_id: None,
-                reserved_auth_token: None,
                 rotate_from_instance_id: None,
                 pending_spec: None,
             },
@@ -1116,7 +1101,6 @@ fn maybe_start_run_proxy(
                     remote_ws_url: Some(remote_ws),
                     remote_auth_token: meta.remote_auth_token.clone(),
                     reserved_instance_id: Some(reserved_iid),
-                    reserved_auth_token: Some(local_tok),
                     rotate_from_instance_id,
                     pending_spec: None,
                 },
@@ -1246,7 +1230,6 @@ fn handle_io_run_child(op_id: UniqueId, frame: &Value) -> i32 {
                                 remote_ws_url: meta.remote_ws_url.clone(),
                                 remote_auth_token: meta.remote_auth_token.clone(),
                                 reserved_instance_id: None,
-                                reserved_auth_token: None,
                                 rotate_from_instance_id: None,
                                 pending_spec: None,
                             },
@@ -1628,7 +1611,6 @@ fn handle_io_catalog_op(op_id: UniqueId, frame: &Value) -> i32 {
                             remote_ws_url: Some(remote_ws_url),
                             remote_auth_token,
                             reserved_instance_id: None,
-                            reserved_auth_token: None,
                             rotate_from_instance_id: None,
                             pending_spec: None,
                         },
@@ -1868,7 +1850,6 @@ fn handle_io_live_op(op_id: UniqueId, frame: &Value) -> i32 {
                             remote_ws_url: Some(remote_ws_url),
                             remote_auth_token,
                             reserved_instance_id: None,
-                            reserved_auth_token: None,
                             rotate_from_instance_id: None,
                             pending_spec: None,
                         },
@@ -2105,7 +2086,6 @@ fn handle_io_live_registry(op_id: UniqueId, frame: &Value) -> i32 {
                     "remote_auth_token": flow.remote_auth_token,
                 });
                 flow.reserved_instance_id = Some(instance_id);
-                flow.reserved_auth_token = auth_token;
                 match submit_typed(EFF_PREPARE_PROXY, &proxy_req) {
                     Ok(proxy_op) => {
                         rt.proxy_ops.insert(proxy_op, flow);
@@ -2211,16 +2191,11 @@ fn handle_io_live_registry(op_id: UniqueId, frame: &Value) -> i32 {
                 if flow.rotate_from_instance_id.take().is_some()
                     && let Some(spec) = flow.pending_spec.take()
                     && let Some(reserved_iid) = flow.reserved_instance_id.clone()
+                    && let Ok(pub_op) = submit_publish(reserved_iid, spec)
                 {
-                    let req = LiveRegistryReq::Publish {
-                        reserved_instance_id: reserved_iid.clone(),
-                        spec,
-                    };
-                    if let Ok(pub_op) = submit_live_registry(&req) {
-                        rt.publish_ops.insert(pub_op, flow);
-                        rt.save();
-                        return 0;
-                    }
+                    rt.publish_ops.insert(pub_op, flow);
+                    rt.save();
+                    return 0;
                 }
                 rt.save();
                 if let Some(ref reserved_iid) = flow.reserved_instance_id {
