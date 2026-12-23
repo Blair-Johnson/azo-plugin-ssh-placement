@@ -17,6 +17,7 @@ effects = [
     "ssh_placement.live_op",
     "ssh_placement.prepare_proxy",
     "ssh_placement.retire_proxy",
+    "ssh_placement.sync_lifecycle",
 ]
 posts = []
 
@@ -36,6 +37,9 @@ survivable = false
 survivable = false
 
 [plugin.custom_effects."ssh_placement.retire_proxy"]
+survivable = false
+
+[plugin.custom_effects."ssh_placement.sync_lifecycle"]
 survivable = false
 
 [build]

@@ -16,6 +16,9 @@ use azo_plugin_sdk::catalog::{
     decode_catalog_request, decode_live_cancel, decode_live_request, emit_catalog_reply,
     emit_live_reply,
 };
+use azo_plugin_sdk::lifecycle::{
+    MSG_ID_FRONTEND_LIFECYCLE_CHANGED, decode_frontend_lifecycle, read_frontend_lifecycle,
+};
 use azo_plugin_sdk::live_registry::{
     EFFECT_ID_LIVE_REGISTRY_OP, LeaseLifetime, LiveRegistryRes, PublishLiveSpec, submit_publish,
     submit_reserve, submit_retire, submit_rotate,
@@ -68,6 +71,7 @@ const EFF_CATALOG_OP: &str = "ssh_placement.catalog_op";
 const EFF_LIVE_OP: &str = "ssh_placement.live_op";
 const EFF_PREPARE_PROXY: &str = "ssh_placement.prepare_proxy";
 const EFF_RETIRE_PROXY: &str = "ssh_placement.retire_proxy";
+const EFF_SYNC_LIFECYCLE: &str = "ssh_placement.sync_lifecycle";
 
 struct HandlerMap {
     msg_run_start: i32,
@@ -81,6 +85,7 @@ struct HandlerMap {
     msg_catalog_cancel: i32,
     msg_live_req: i32,
     msg_live_cancel: i32,
+    msg_lifecycle_changed: i32,
     qry_collect_placements: i32,
     qry_prepare_placement: i32,
     qry_active_runs: i32,
@@ -97,6 +102,7 @@ struct HandlerMap {
     io_live_op: i32,
     io_prepare_proxy: i32,
     io_retire_proxy: i32,
+    io_sync_lifecycle: i32,
     io_live_registry: i32,
 }
 
@@ -107,6 +113,7 @@ fn build_component() -> (ComponentDesc, HandlerMap) {
     let lh = add_live_session_provider_hooks(&mut comp);
     let qry_required_reload_tags =
         comp.ensure_on_query(QueryKindDesc::Collect, QUERY_ID_REQUIRED_RELOAD_TAGS);
+    let msg_lifecycle_changed = comp.ensure_on_message(MSG_ID_FRONTEND_LIFECYCLE_CHANGED);
     let qry_config_specs = comp.ensure_on_query(QueryKindDesc::Collect, QUERY_ID_CONFIG_SPECS);
     let qry_config_validate =
         comp.ensure_on_query(QueryKindDesc::Collect, QUERY_ID_CONFIG_VALIDATE);
@@ -120,6 +127,7 @@ fn build_component() -> (ComponentDesc, HandlerMap) {
         EFF_LIVE_OP,
         EFF_PREPARE_PROXY,
         EFF_RETIRE_PROXY,
+        EFF_SYNC_LIFECYCLE,
         EFFECT_ID_LIVE_REGISTRY_OP,
     ] {
         comp.ensure_emit(eff);
@@ -131,6 +139,7 @@ fn build_component() -> (ComponentDesc, HandlerMap) {
     let io_live_op = comp.ensure_on_io(EFF_LIVE_OP);
     let io_prepare_proxy = comp.ensure_on_io(EFF_PREPARE_PROXY);
     let io_retire_proxy = comp.ensure_on_io(EFF_RETIRE_PROXY);
+    let io_sync_lifecycle = comp.ensure_on_io(EFF_SYNC_LIFECYCLE);
     let io_live_registry = comp.ensure_on_io(EFFECT_ID_LIVE_REGISTRY_OP);
 
     let map = HandlerMap {
@@ -145,6 +154,7 @@ fn build_component() -> (ComponentDesc, HandlerMap) {
         msg_catalog_cancel: ch.msg_cancel,
         msg_live_req: lh.msg_request,
         msg_live_cancel: lh.msg_cancel,
+        msg_lifecycle_changed,
         qry_collect_placements: ph.query_collect_placements,
         qry_prepare_placement: ph.query_prepare_placement,
         qry_active_runs: ph.query_active_runs,
@@ -161,6 +171,7 @@ fn build_component() -> (ComponentDesc, HandlerMap) {
         io_live_op,
         io_prepare_proxy,
         io_retire_proxy,
+        io_sync_lifecycle,
         io_live_registry,
     };
     (comp, map)
@@ -203,6 +214,7 @@ fn build_registration_json() -> JsonValue {
                 json_obj([("id", json_str(EFF_LIVE_OP)), ("survivable", JsonValue::Bool(false))]),
                 json_obj([("id", json_str(EFF_PREPARE_PROXY)), ("survivable", JsonValue::Bool(false))]),
                 json_obj([("id", json_str(EFF_RETIRE_PROXY)), ("survivable", JsonValue::Bool(false))]),
+                json_obj([("id", json_str(EFF_SYNC_LIFECYCLE)), ("survivable", JsonValue::Bool(false))]),
             ]),
         ),
     ])
@@ -372,6 +384,13 @@ fn live_op_set() -> BTreeSet<UniqueId> {
         }
     }
     set
+}
+
+fn current_parent_lifecycle_mode() -> String {
+    match read_frontend_lifecycle() {
+        Ok(lc) if lc.mode.trim() == "background" => String::from("background"),
+        _ => String::from("foreground"),
+    }
 }
 
 fn resolve_setting_str(key: &str) -> Option<String> {
@@ -1116,6 +1135,27 @@ pub extern "C" fn azo_on_message(comp_idx: i32, msg_idx: i32, input_len: i32) ->
     if msg_idx == hm.msg_live_cancel {
         return handle_live_cancel(&raw);
     }
+    if msg_idx == hm.msg_lifecycle_changed {
+        let mode = match decode_frontend_lifecycle(&raw) {
+            Ok(lc) if lc.mode.trim() == "background" => "background",
+            Ok(_) => "foreground",
+            Err(_) => return 0,
+        };
+        let st = DurableState::load();
+        let live = live_op_set();
+        for active in st.ledger.active_runs(&live) {
+            if let Some(meta) = st.run_meta.get(&active.run_id) {
+                let _ = submit_typed(
+                    EFF_SYNC_LIFECYCLE,
+                    &json!({
+                        "session_id": meta.child_session_id,
+                        "mode": mode,
+                    }),
+                );
+            }
+        }
+        return 0;
+    }
 
     write_error("unknown msg_idx")
 }
@@ -1154,6 +1194,7 @@ fn handle_run_start(raw: &[u8]) -> i32 {
         "child_session_id": child_sid,
         "placement": placement,
         "placement_params_json": payload.placement_params_json,
+        "initial_lifecycle": current_parent_lifecycle_mode(),
         "cfg_overrides": current_cfg_overrides(),
         "parent_llm": collect_parent_llm_snapshot(payload.placement_params_json.as_deref()),
         "init": payload.init,
@@ -1506,7 +1547,7 @@ pub extern "C" fn azo_on_io(
     if eff_idx == hm.io_prepare_proxy {
         return handle_io_prepare_proxy(op_id, &frame);
     }
-    if eff_idx == hm.io_retire_proxy {
+    if eff_idx == hm.io_retire_proxy || eff_idx == hm.io_sync_lifecycle {
         return 0;
     }
     if eff_idx == hm.io_live_registry {
@@ -2345,8 +2386,16 @@ fn handle_io_prepare_proxy(op_id: UniqueId, frame: &Value) -> i32 {
         capabilities: vec![String::from("attach")],
         generation: None,
         attach_scope: None,
-        lifecycle: None,
-        lifecycle_holder: None,
+        lifecycle: if flow.owned_by_parent {
+            Some(current_parent_lifecycle_mode())
+        } else {
+            None
+        },
+        lifecycle_holder: if flow.owned_by_parent {
+            Some(String::new())
+        } else {
+            None
+        },
         parent_session_id: session_id().filter(|s| !s.is_empty()),
         owned_by_parent: Some(flow.owned_by_parent),
         expected_hello_instance_id: flow.remote_instance_id.clone(),

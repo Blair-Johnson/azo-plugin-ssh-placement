@@ -41,6 +41,7 @@ const EFF_CATALOG_OP: &str = "ssh_placement.catalog_op";
 const EFF_LIVE_OP: &str = "ssh_placement.live_op";
 const EFF_PREPARE_PROXY: &str = "ssh_placement.prepare_proxy";
 const EFF_RETIRE_PROXY: &str = "ssh_placement.retire_proxy";
+const EFF_SYNC_LIFECYCLE: &str = "ssh_placement.sync_lifecycle";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PersistedChildHandle {
@@ -59,6 +60,8 @@ struct PersistedChildHandle {
     llm_routes: BTreeMap<String, LlmProxyRoute>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     llm_snapshot: Option<ParentLlmSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial_lifecycle: Option<String>,
 }
 
 #[derive(Default)]
@@ -580,6 +583,18 @@ impl SshPlacementDriver {
             None => (None, None, None, BTreeMap::new()),
         };
 
+        let initial_lifecycle = req
+            .get("initial_lifecycle")
+            .and_then(Value::as_str)
+            .map(|s| {
+                if s.trim() == "background" {
+                    String::from("background")
+                } else {
+                    String::from("foreground")
+                }
+            })
+            .unwrap_or_else(|| String::from("foreground"));
+
         let ready = match launch_remote_managed_child(
             &cfg,
             target_override.as_deref(),
@@ -591,6 +606,7 @@ impl SshPlacementDriver {
             &owner,
             &init,
             &bootstrap,
+            Some(&initial_lifecycle),
             llm_launch_ref.as_ref(),
         )
         .await
@@ -626,6 +642,7 @@ impl SshPlacementDriver {
             llm_remote_port,
             llm_routes,
             llm_snapshot,
+            initial_lifecycle: Some(initial_lifecycle),
         };
         let closing_now = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1072,6 +1089,42 @@ impl SshPlacementDriver {
         }
     }
 
+    async fn handle_sync_lifecycle(self: Arc<Self>, req: Value) -> OpOutcome {
+        let Some(sid) = req.get("session_id").and_then(Value::as_str) else {
+            return OpOutcome::Completed(json!({ "ok": false }));
+        };
+        let mode = match req.get("mode").and_then(Value::as_str).map(str::trim) {
+            Some("background") => "background",
+            _ => "foreground",
+        };
+        let handle_opt = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(h) = st.children_by_session.get_mut(sid) {
+                h.initial_lifecycle = Some(mode.to_string());
+                Some(h.clone())
+            } else {
+                None
+            }
+        };
+        let Some(handle) = handle_opt else {
+            return OpOutcome::Completed(json!({ "ok": false }));
+        };
+        self.persist_handles();
+        if !handle.local_ctrl_sock.is_empty() {
+            let ctrl_req = json!({
+                "op": "sync_parent_lifecycle",
+                "owner": handle.owner,
+                "mode": mode,
+            });
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                send_ctrl_rpc(Path::new(&handle.local_ctrl_sock), &ctrl_req),
+            )
+            .await;
+        }
+        OpOutcome::Completed(json!({ "ok": true, "mode": mode }))
+    }
+
     async fn handle_retire_proxy(self: Arc<Self>, req: Value) -> OpOutcome {
         if let Some(iid) = req.get("instance_id").and_then(Value::as_str) {
             let old = {
@@ -1111,6 +1164,7 @@ impl IpcDriverHandler for SshPlacementDriver {
                 EFF_LIVE_OP => this.handle_live_op(req).await,
                 EFF_PREPARE_PROXY => this.handle_prepare_proxy(req).await,
                 EFF_RETIRE_PROXY => this.handle_retire_proxy(req).await,
+                EFF_SYNC_LIFECYCLE => this.handle_sync_lifecycle(req).await,
                 other => OpOutcome::Failed(format!("unsupported effect '{other}'")),
             }
         })
@@ -1291,6 +1345,7 @@ impl IpcDriverHandler for SshPlacementDriver {
                         &handle.owner,
                         &restore_init,
                         &json!([]),
+                        handle.initial_lifecycle.as_deref(),
                         restored_llm_launch.as_ref(),
                     )
                     .await

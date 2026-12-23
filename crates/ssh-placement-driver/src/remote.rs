@@ -915,8 +915,13 @@ pub async fn launch_remote_managed_child(
     owner: &Value,
     init: &Value,
     bootstrap: &Value,
+    initial_lifecycle: Option<&str>,
     llm_proxy: Option<&ChildLlmProxyLaunch>,
 ) -> Result<RemoteChildReady, String> {
+    let effective_lifecycle = match initial_lifecycle.map(str::trim) {
+        Some("background") => "background",
+        _ => "foreground",
+    };
     let remote_project = cfg.effective_project(project);
     let session_init = durable_init_to_session_init(init, child_session_id);
 
@@ -978,7 +983,8 @@ pub async fn launch_remote_managed_child(
             "ready_file_path": ready_path,
             "lifecycle_locked": true,
             "owned_by_parent": true,
-            "initial_lifecycle": "background",
+            "initial_lifecycle": effective_lifecycle,
+            "initial_lifecycle_holder": "",
             "tree_depth": 1,
         });
         let spec_bytes =
@@ -1142,7 +1148,8 @@ pub async fn launch_remote_managed_child(
         "ready_file_path": "__READY_FILE__",
         "lifecycle_locked": true,
         "owned_by_parent": true,
-        "initial_lifecycle": "background",
+        "initial_lifecycle": effective_lifecycle,
+        "initial_lifecycle_holder": "",
         "tree_depth": 1,
     });
     let spec_b64 = base64::Engine::encode(
