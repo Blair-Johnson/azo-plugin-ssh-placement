@@ -33,9 +33,9 @@ use azo_plugin_sdk::serde_json::{self, Value, json};
 use azo_plugin_sdk::sessions::{ComponentDesc, QueryKindDesc, derive_placed_session_id};
 use azo_plugin_sdk::{
     ABI_VERSION, CONTROL_CONTINUE, CONTROL_STOP, Id, JsonValue, UniqueId, cancel, json_i64,
-    json_obj, json_str, json_u64, ops_json, query_json, read_input, session_id, state_get_typed,
-    state_put_typed, submit_typed, submit_typed_with_meta, write_error, write_output_json,
-    write_output_typed,
+    json_obj, json_str, json_u64, ops_json, query_json, query_typed, read_input, session_id,
+    state_get_typed, state_put_typed, submit_typed, submit_typed_with_meta, write_error,
+    write_output_json, write_output_typed,
 };
 use serde::{Deserialize, Serialize};
 
@@ -50,11 +50,17 @@ const PROVIDER_SSH: &str = "ssh";
 const SETTING_SSH_TARGET: &str = "ssh_placement.target";
 const SETTING_SSH_REMOTE_WORKDIR: &str = "ssh_placement.remote_workdir";
 const SETTING_SSH_REMOTE_AZO_BIN: &str = "ssh_placement.remote_azo_bin";
+const SETTING_SSH_LLM_MODE: &str = "ssh_placement.llm_mode";
+
+const LLM_MODE_PARENT_PROXY: &str = "parent_proxy";
+const LLM_MODE_HYBRID: &str = "hybrid";
+const LLM_MODE_REMOTE_NATIVE: &str = "remote_native";
 
 const QUERY_ID_CONFIG_SPECS: &str = "l1.config.specs";
 const QUERY_ID_CONFIG_VALIDATE: &str = "l1.config.validate";
 const QUERY_ID_CONFIG_RESOLVE: &str = "l1.config.resolve";
 const QUERY_ID_PLUGIN_SETTINGS_UI_META: &str = "l3.frontend.plugin_settings.ui_meta";
+const QUERY_ID_LIST_MODEL_PROFILES: &str = "l3.models.list";
 
 const EFF_RUN_CHILD: &str = "ssh_placement.run_child";
 const EFF_SEND_CHILD: &str = "ssh_placement.send_child";
@@ -381,6 +387,69 @@ fn resolve_setting_str(key: &str) -> Option<String> {
     }
 }
 
+fn is_valid_llm_mode(mode: &str) -> bool {
+    matches!(
+        mode,
+        LLM_MODE_PARENT_PROXY | LLM_MODE_HYBRID | LLM_MODE_REMOTE_NATIVE
+    )
+}
+
+fn collect_parent_llm_snapshot(call_params_json: Option<&str>) -> Value {
+    let call_mode = call_params_json
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| {
+            v.get("llm_mode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|m| is_valid_llm_mode(m))
+                .map(String::from)
+        });
+    let mode = call_mode
+        .or_else(|| resolve_setting_str(SETTING_SSH_LLM_MODE).filter(|m| is_valid_llm_mode(m)))
+        .unwrap_or_else(|| String::from(LLM_MODE_PARENT_PROXY));
+
+    if mode == LLM_MODE_REMOTE_NATIVE {
+        return json!({
+            "mode": mode,
+            "profiles": [],
+        });
+    }
+
+    let active_profile = resolve_setting_str("llm.profile");
+    let fallback_api = resolve_setting_str("llm.api");
+    let fallback_endpoint = resolve_setting_str("llm.endpoint");
+    let fallback_model = resolve_setting_str("llm.model");
+
+    let mut profiles: Vec<Value> = Vec::new();
+    if let Ok(Value::Array(entries)) = query_typed::<(), Value>(QUERY_ID_LIST_MODEL_PROFILES, &()) {
+        for entry in entries {
+            let Some(pair) = entry.as_array() else {
+                continue;
+            };
+            if pair.len() != 2 {
+                continue;
+            }
+            let Some(res) = pair[1].as_object() else {
+                continue;
+            };
+            if let Some(ok_prof) = res.get("Ok").or_else(|| res.get("ok"))
+                && ok_prof.is_object()
+            {
+                profiles.push(ok_prof.clone());
+            }
+        }
+    }
+
+    json!({
+        "mode": mode,
+        "active_profile": active_profile,
+        "fallback_api": fallback_api,
+        "fallback_endpoint": fallback_endpoint,
+        "fallback_model": fallback_model,
+        "profiles": profiles,
+    })
+}
+
 fn current_cfg_overrides() -> Value {
     let mut obj = serde_json::Map::new();
     if let Some(t) = resolve_setting_str(SETTING_SSH_TARGET) {
@@ -421,6 +490,11 @@ fn build_config_specs() -> JsonValue {
             "Path or binary name of `azo` on the remote SSH host (default: 'azo').",
             "azo",
         ),
+        spec(
+            SETTING_SSH_LLM_MODE,
+            "How remote SSH subagents authenticate LLM inference: 'parent_proxy' (tunnel parent keys + remote models in /model), 'hybrid' (prefer remote keys, fallback to parent proxy + parent/* in /model), or 'remote_native' (remote config only, no LLM tunnel).",
+            LLM_MODE_PARENT_PROXY,
+        ),
     ])
 }
 
@@ -433,7 +507,10 @@ fn validate_config_setting(raw: &[u8]) -> Vec<String> {
     };
     if !matches!(
         key,
-        SETTING_SSH_TARGET | SETTING_SSH_REMOTE_WORKDIR | SETTING_SSH_REMOTE_AZO_BIN
+        SETTING_SSH_TARGET
+            | SETTING_SSH_REMOTE_WORKDIR
+            | SETTING_SSH_REMOTE_AZO_BIN
+            | SETTING_SSH_LLM_MODE
     ) {
         return Vec::new();
     }
@@ -449,6 +526,11 @@ fn validate_config_setting(raw: &[u8]) -> Vec<String> {
         && let Err(msg) = validate_ssh_target(s)
     {
         return vec![msg];
+    }
+    if key == SETTING_SSH_LLM_MODE && !s.is_empty() && !is_valid_llm_mode(s) {
+        return vec![format!(
+            "{SETTING_SSH_LLM_MODE} must be one of: parent_proxy, hybrid, remote_native"
+        )];
     }
     Vec::new()
 }
@@ -468,6 +550,19 @@ fn build_plugin_settings_ui_meta() -> JsonValue {
             ("order_hint", json_i64(order)),
         ])
     };
+    let mut llm_mode_labels = BTreeMap::new();
+    llm_mode_labels.insert(
+        String::from(LLM_MODE_PARENT_PROXY),
+        json_str("Parent proxy (parent keys + remote models in /model)"),
+    );
+    llm_mode_labels.insert(
+        String::from(LLM_MODE_HYBRID),
+        json_str("Hybrid (prefer remote keys, fallback + parent/* in /model)"),
+    );
+    llm_mode_labels.insert(
+        String::from(LLM_MODE_REMOTE_NATIVE),
+        json_str("Remote native only (no LLM tunnel)"),
+    );
     JsonValue::Array(vec![
         row(
             SETTING_SSH_TARGET,
@@ -487,6 +582,32 @@ fn build_plugin_settings_ui_meta() -> JsonValue {
             "Binary name or absolute path to `azo` on the remote host (default: `azo`).",
             30,
         ),
+        json_obj([
+            ("wire_key", json_str(SETTING_SSH_LLM_MODE)),
+            ("setting_key", json_str(SETTING_SSH_LLM_MODE)),
+            ("group", json_str("SSH Remote Placement")),
+            ("label", json_str("Remote LLM auth mode")),
+            (
+                "help",
+                json_str(
+                    "Choose whether remote subagents tunnel LLM calls through your local credentials (`parent_proxy`), prefer remote keys with parent fallback (`hybrid`), or use only remote config (`remote_native`).",
+                ),
+            ),
+            ("kind", json_str("choice")),
+            ("writable", JsonValue::Bool(true)),
+            ("apply", json_str("live")),
+            (
+                "choices",
+                JsonValue::Array(vec![
+                    json_str(LLM_MODE_PARENT_PROXY),
+                    json_str(LLM_MODE_HYBRID),
+                    json_str(LLM_MODE_REMOTE_NATIVE),
+                ]),
+            ),
+            ("value_labels", JsonValue::Object(llm_mode_labels)),
+            ("persist_global", JsonValue::Bool(true)),
+            ("order_hint", json_i64(40)),
+        ]),
     ])
 }
 
@@ -616,7 +737,8 @@ pub extern "C" fn azo_on_query(comp_idx: i32, query_idx: i32, input_len: i32) ->
              - `\"ssh:user@host\"` — shorthand to target a specific SSH host.\n\n\
              **`params.placement_params` keys (do not use `cwd` for SSH placement):**\n\
              - `target` (optional string): SSH destination (`user@host`), overrides the default target.\n\
-             - `workdir` (optional string): Absolute working directory on the remote host.\n",
+             - `workdir` (optional string): Absolute working directory on the remote host.\n\
+             - `llm_mode` (optional string): `\"parent_proxy\"` (default), `\"hybrid\"`, or `\"remote_native\"`.\n",
         );
         if let Some(ref t) = configured_target {
             docs.push_str(&format!("\n**Configured default target:** `{t}`\n"));
@@ -642,7 +764,7 @@ pub extern "C" fn azo_on_query(comp_idx: i32, query_idx: i32, input_len: i32) ->
             "name": PLACEMENT_SSH,
             "aliases": [],
             "description": description,
-            "params_hint": "target?, workdir?",
+            "params_hint": "target?, workdir?, llm_mode?",
             "docs": docs,
             "is_default": false,
             "supports_presets": false,
@@ -697,6 +819,22 @@ pub extern "C" fn azo_on_query(comp_idx: i32, query_idx: i32, input_len: i32) ->
                     };
                 }
             }
+        }
+
+        if let Some(lm) = merged.get("llm_mode").and_then(Value::as_str)
+            && !lm.trim().is_empty()
+            && !is_valid_llm_mode(lm.trim())
+        {
+            let out = Some(PreparePlacementOutcome::Error {
+                message: format!(
+                    "invalid ssh placement_params.llm_mode '{lm}' (expected parent_proxy, hybrid, or remote_native)"
+                ),
+            });
+            return if write_output_typed(&out) < 0 {
+                -1
+            } else {
+                CONTROL_STOP
+            };
         }
 
         let target_opt = extract_target_from_placement(placement, &merged);
@@ -1017,6 +1155,7 @@ fn handle_run_start(raw: &[u8]) -> i32 {
         "placement": placement,
         "placement_params_json": payload.placement_params_json,
         "cfg_overrides": current_cfg_overrides(),
+        "parent_llm": collect_parent_llm_snapshot(payload.placement_params_json.as_deref()),
         "init": payload.init,
         "bootstrap": payload.bootstrap,
     });

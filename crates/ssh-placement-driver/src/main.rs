@@ -4,6 +4,7 @@
 //! execution, reload-survivable reconciliation (`adopt_op`), remote saved/live discovery,
 //! and authenticated loopback WebSocket proxying.
 
+mod llm_proxy;
 mod proxy;
 mod remote;
 
@@ -21,12 +22,17 @@ use serde_json::{Value, json};
 use tokio::net::UnixStream;
 use tokio::process::Child;
 
+use crate::llm_proxy::{
+    LlmProxyRoute, LlmProxyServer, ParentLlmSnapshot, build_child_proxy_config,
+    generate_ephemeral_token,
+};
 use crate::proxy::{ProxyHandle, start_ws_proxy};
 use crate::remote::{
-    SshConfig, delete_remote_saved_session, launch_remote_managed_child, list_remote_live_sessions,
-    list_remote_saved_sessions, now_unix_ms, read_ctrl_frame, read_remote_published_result,
-    revive_remote_saved_session, safe_component, short_sock_dir, short_sock_name,
-    start_ssh_tcp_forward, start_ssh_unix_forward, write_ctrl_frame, write_private_file,
+    ChildLlmProxyLaunch, SshConfig, delete_remote_saved_session, launch_remote_managed_child,
+    list_remote_live_sessions, list_remote_saved_sessions, now_unix_ms, pick_remote_free_port,
+    read_ctrl_frame, read_remote_published_result, revive_remote_saved_session, safe_component,
+    short_sock_dir, short_sock_name, start_ssh_reverse_tcp_forward, start_ssh_tcp_forward,
+    start_ssh_unix_forward, write_ctrl_frame, write_private_file,
 };
 
 const EFF_RUN_CHILD: &str = "ssh_placement.run_child";
@@ -45,6 +51,14 @@ struct PersistedChildHandle {
     local_ctrl_sock: String,
     owner: Value,
     last_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    llm_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    llm_remote_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    llm_routes: BTreeMap<String, LlmProxyRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    llm_snapshot: Option<ParentLlmSnapshot>,
 }
 
 #[derive(Default)]
@@ -55,6 +69,10 @@ struct DriverState {
     children_by_session: BTreeMap<String, PersistedChildHandle>,
     /// Active SSH Unix-socket forward processes keyed by `child_session_id`.
     ctrl_tunnels: BTreeMap<String, Child>,
+    /// Active SSH reverse TCP tunnel processes (`ssh -N -R`) for LLM proxying keyed by `child_session_id`.
+    llm_tunnels: BTreeMap<String, Child>,
+    /// Shared local authenticated streaming LLM reverse-proxy server (lazily started).
+    llm_proxy: Option<Arc<LlmProxyServer>>,
     /// Active local authenticated WS proxies keyed by reserved `instance_id`.
     proxies: BTreeMap<String, ProxyHandle>,
     /// Set once `close_with_reason` starts so in-flight remote launches can honour shutdown/leave.
@@ -129,14 +147,109 @@ impl SshPlacementDriver {
         }
     }
 
-    fn remove_child_handle(&self, child_sid: &str) -> Option<Child> {
-        let tunnel = {
+    fn remove_child_handle(&self, child_sid: &str) -> (Option<Child>, Option<Child>) {
+        let (ctrl_tunnel, llm_tunnel, llm_proxy) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.children_by_session.remove(child_sid);
-            st.ctrl_tunnels.remove(child_sid)
+            (
+                st.ctrl_tunnels.remove(child_sid),
+                st.llm_tunnels.remove(child_sid),
+                st.llm_proxy.clone(),
+            )
         };
+        if let Some(proxy) = llm_proxy {
+            proxy.revoke_child(child_sid);
+        }
         self.persist_handles();
-        tunnel
+        (ctrl_tunnel, llm_tunnel)
+    }
+
+    async fn ensure_llm_proxy(&self) -> Result<Arc<LlmProxyServer>, String> {
+        {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref srv) = st.llm_proxy {
+                return Ok(Arc::clone(srv));
+            }
+        }
+        let started = Arc::new(LlmProxyServer::start().await?);
+        let winner = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref existing) = st.llm_proxy {
+                Arc::clone(existing)
+            } else {
+                st.llm_proxy = Some(Arc::clone(&started));
+                Arc::clone(&started)
+            }
+        };
+        if !Arc::ptr_eq(&winner, &started)
+            && let Ok(extra) = Arc::try_unwrap(started)
+        {
+            extra.shutdown().await;
+        }
+        Ok(winner)
+    }
+
+    async fn prepare_child_llm_proxy(
+        &self,
+        cfg: &SshConfig,
+        effective_target: &str,
+        child_sid: &str,
+        snap: &ParentLlmSnapshot,
+    ) -> Option<(
+        ChildLlmProxyLaunch,
+        String,
+        u16,
+        BTreeMap<String, LlmProxyRoute>,
+    )> {
+        if snap.mode.trim() == "remote_native" {
+            return None;
+        }
+        if cfg
+            .remote_extra_args
+            .iter()
+            .any(|a| a == "--endpoint" || a.starts_with("--endpoint="))
+        {
+            return None;
+        }
+        let server = self.ensure_llm_proxy().await.ok()?;
+        let local_port = server.port();
+        let remote_port = if cfg.local_shim_mode {
+            local_port
+        } else {
+            pick_remote_free_port(cfg, effective_target).await.ok()?
+        };
+        let built = build_child_proxy_config(snap, remote_port)?;
+        let token = generate_ephemeral_token();
+        server.register_child(child_sid, token.clone(), built.routes.clone());
+
+        if !cfg.local_shim_mode {
+            match start_ssh_reverse_tcp_forward(cfg, effective_target, remote_port, local_port)
+                .await
+            {
+                Ok(tunnel) => {
+                    let old_tunnel = {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.llm_tunnels.insert(child_sid.to_string(), tunnel)
+                    };
+                    if let Some(mut old) = old_tunnel {
+                        let _ = old.kill().await;
+                        let _ = old.wait().await;
+                    }
+                }
+                Err(_) => {
+                    server.revoke_child(child_sid);
+                    return None;
+                }
+            }
+        }
+
+        let launch = ChildLlmProxyLaunch {
+            config_json: built.config_json,
+            token: token.clone(),
+            remote_port,
+            hybrid_fallback: built.hybrid_fallback,
+        };
+        Some((launch, token, remote_port, built.routes))
     }
 
     fn find_child_by_op_or_session(
@@ -439,6 +552,23 @@ impl SshPlacementDriver {
             "op_id": op.op_id(),
         });
 
+        let llm_snapshot: Option<ParentLlmSnapshot> = req
+            .get("parent_llm")
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        let prepared_llm = match llm_snapshot.as_ref() {
+            Some(snap) => {
+                self.prepare_child_llm_proxy(&cfg, &effective_target, &child_sid, snap)
+                    .await
+            }
+            None => None,
+        };
+        let (llm_launch_ref, llm_token, llm_remote_port, llm_routes) = match prepared_llm {
+            Some((launch, tok, rport, routes)) => {
+                (Some(launch), Some(tok), Some(rport), routes)
+            }
+            None => (None, None, None, BTreeMap::new()),
+        };
+
         let ready = match launch_remote_managed_child(
             &cfg,
             target_override.as_deref(),
@@ -450,11 +580,23 @@ impl SshPlacementDriver {
             &owner,
             &init,
             &bootstrap,
+            llm_launch_ref.as_ref(),
         )
         .await
         {
             Ok(r) => r,
-            Err(e) => return OpOutcome::Failed(e),
+            Err(e) => {
+                let (ct, lt) = self.remove_child_handle(&child_sid);
+                if let Some(mut t) = ct {
+                    let _ = t.kill().await;
+                    let _ = t.wait().await;
+                }
+                if let Some(mut t) = lt {
+                    let _ = t.kill().await;
+                    let _ = t.wait().await;
+                }
+                return OpOutcome::Failed(e);
+            }
         };
 
         let mut handle = PersistedChildHandle {
@@ -469,6 +611,10 @@ impl SshPlacementDriver {
             },
             owner: owner.clone(),
             last_seq: 0,
+            llm_token,
+            llm_remote_port,
+            llm_routes,
+            llm_snapshot,
         };
         let closing_now = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -568,7 +714,12 @@ impl SshPlacementDriver {
 
         match stream_attach_run(Arc::clone(&self), op, handle, false).await {
             StreamExit::Outcome(outcome) => {
-                if let Some(mut tunnel) = self.remove_child_handle(&child_sid) {
+                let (ct, lt) = self.remove_child_handle(&child_sid);
+                if let Some(mut tunnel) = ct {
+                    let _ = tunnel.kill().await;
+                    let _ = tunnel.wait().await;
+                }
+                if let Some(mut tunnel) = lt {
                     let _ = tunnel.kill().await;
                     let _ = tunnel.wait().await;
                 }
@@ -1048,11 +1199,46 @@ impl IpcDriverHandler for SshPlacementDriver {
                 let mut alive = ping_res
                     .is_ok_and(|r| r.get("kind").and_then(Value::as_str) == Some("pong"));
 
+                if alive
+                    && !handle.llm_routes.is_empty()
+                    && let (Some(tok), Some(rport)) =
+                        (handle.llm_token.clone(), handle.llm_remote_port)
+                    && let Ok(server) = this.ensure_llm_proxy().await
+                {
+                    server.register_child(&handle.session_id, tok, handle.llm_routes.clone());
+                    if !cfg.local_shim_mode
+                        && let Ok(tunnel) = start_ssh_reverse_tcp_forward(
+                            &cfg,
+                            &handle.target,
+                            rport,
+                            server.port(),
+                        )
+                        .await
+                    {
+                        let old = {
+                            let mut st = this.state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.llm_tunnels.insert(handle.session_id.clone(), tunnel)
+                        };
+                        if let Some(mut old_t) = old {
+                            let _ = old_t.kill().await;
+                            let _ = old_t.wait().await;
+                        }
+                    }
+                }
+
                 let mut resumed_ready = None;
                 if !alive {
                     // Check for durable "result-before-stop" in remote checkpoint before respawning!
                     if let Some(outcome) = try_recover_published_result(&this, &handle).await {
-                        let _ = this.remove_child_handle(&handle.session_id);
+                        let (ct, lt) = this.remove_child_handle(&handle.session_id);
+                        if let Some(mut t) = ct {
+                            let _ = t.kill().await;
+                            let _ = t.wait().await;
+                        }
+                        if let Some(mut t) = lt {
+                            let _ = t.kill().await;
+                            let _ = t.wait().await;
+                        }
                         results.push((rop.op_id, ReconcileStatus::Terminal(outcome)));
                         continue;
                     }
@@ -1062,6 +1248,27 @@ impl IpcDriverHandler for SshPlacementDriver {
                         "kind": "restore",
                         "session_id": handle.session_id,
                     });
+                    let restored_llm = match handle.llm_snapshot.as_ref() {
+                        Some(snap) => {
+                            this.prepare_child_llm_proxy(
+                                &cfg,
+                                &handle.target,
+                                &handle.session_id,
+                                snap,
+                            )
+                            .await
+                        }
+                        None => None,
+                    };
+                    let restored_llm_launch = match restored_llm {
+                        Some((launch, tok, rport, routes)) => {
+                            handle.llm_token = Some(tok);
+                            handle.llm_remote_port = Some(rport);
+                            handle.llm_routes = routes;
+                            Some(launch)
+                        }
+                        None => None,
+                    };
                     if let Ok(ready) = launch_remote_managed_child(
                         &cfg,
                         Some(&handle.target),
@@ -1073,6 +1280,7 @@ impl IpcDriverHandler for SshPlacementDriver {
                         &handle.owner,
                         &restore_init,
                         &json!([]),
+                        restored_llm_launch.as_ref(),
                     )
                     .await
                     {
@@ -1111,7 +1319,15 @@ impl IpcDriverHandler for SshPlacementDriver {
                 }
 
                 if !alive {
-                    let _ = this.remove_child_handle(&handle.session_id);
+                    let (ct, lt) = this.remove_child_handle(&handle.session_id);
+                    if let Some(mut t) = ct {
+                        let _ = t.kill().await;
+                        let _ = t.wait().await;
+                    }
+                    if let Some(mut t) = lt {
+                        let _ = t.kill().await;
+                        let _ = t.wait().await;
+                    }
                     results.push((rop.op_id, ReconcileStatus::Terminal(OpOutcome::Interrupted)));
                     continue;
                 }
@@ -1138,7 +1354,12 @@ impl IpcDriverHandler for SshPlacementDriver {
                         stream_attach_run(Arc::clone(&driver_clone), adopted.clone(), handle, cancelling)
                             .await
                     {
-                        if let Some(mut tunnel) = driver_clone.remove_child_handle(&sid_done) {
+                        let (ct, lt) = driver_clone.remove_child_handle(&sid_done);
+                        if let Some(mut tunnel) = ct {
+                            let _ = tunnel.kill().await;
+                            let _ = tunnel.wait().await;
+                        }
+                        if let Some(mut tunnel) = lt {
                             let _ = tunnel.kill().await;
                             let _ = tunnel.wait().await;
                         }
@@ -1156,7 +1377,7 @@ impl IpcDriverHandler for SshPlacementDriver {
             state: Arc::clone(&self.state),
         });
         Box::pin(async move {
-            let (cfg, ctx, children_to_stop, clear_handles, tunnels, proxies) = {
+            let (cfg, ctx, children_to_stop, clear_handles, tunnels, llm_tunnels, llm_proxy, proxies) = {
                 let mut st = this.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.closing = Some((mode, reason));
                 let (children, clear) = match (reason, mode) {
@@ -1175,6 +1396,10 @@ impl IpcDriverHandler for SshPlacementDriver {
                 let tunnels: Vec<Child> = std::mem::take(&mut st.ctrl_tunnels)
                     .into_values()
                     .collect();
+                let llm_tunnels: Vec<Child> = std::mem::take(&mut st.llm_tunnels)
+                    .into_values()
+                    .collect();
+                let llm_proxy = st.llm_proxy.take();
                 let proxies: Vec<ProxyHandle> = std::mem::take(&mut st.proxies)
                     .into_values()
                     .collect();
@@ -1184,6 +1409,8 @@ impl IpcDriverHandler for SshPlacementDriver {
                     children,
                     clear,
                     tunnels,
+                    llm_tunnels,
+                    llm_proxy,
                     proxies,
                 )
             };
@@ -1239,6 +1466,15 @@ impl IpcDriverHandler for SshPlacementDriver {
             }
             for proxy in proxies {
                 proxy.shutdown().await;
+            }
+            if let Some(srv) = llm_proxy
+                && let Ok(owned) = Arc::try_unwrap(srv)
+            {
+                owned.shutdown().await;
+            }
+            for mut tunnel in llm_tunnels {
+                let _ = tunnel.kill().await;
+                let _ = tunnel.wait().await;
             }
             for mut tunnel in tunnels {
                 let _ = tunnel.kill().await;

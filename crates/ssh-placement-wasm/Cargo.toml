@@ -8,5 +8,5 @@ description = "Pure Sans-I/O WASM plugin for SSH remote subagent placement, cata
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-azo-plugin-sdk = { path = "../../../azo-rs-worktrees/extensible-session-placement/sdk/azo-plugin-sdk" }
+azo-plugin-sdk = { path = "../../../azo-rs/sdk/azo-plugin-sdk" }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }

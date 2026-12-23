@@ -633,7 +633,7 @@ pub async fn read_remote_published_result(
     }
 
     let remote_home_expr = if cfg.remote_azo_home.trim().is_empty() {
-        String::from("\"$HOME/.local/share/azo\"")
+        String::from("\"$HOME/.local/share/azo-rs\"")
     } else {
         shell_quote(cfg.remote_azo_home.trim())
     };
@@ -857,6 +857,24 @@ fn read_local_shim_saved_sessions(state_root: &Path, project: &str) -> Vec<Remot
     out
 }
 
+/// Ephemeral LLM reverse-proxy config layered via `--config` when spawning a remote child.
+#[derive(Clone, Debug)]
+pub struct ChildLlmProxyLaunch {
+    pub config_json: Value,
+    pub token: String,
+    pub remote_port: u16,
+    pub hybrid_fallback: Option<(String, Value)>,
+}
+
+fn remote_local_shim_has_native_profile(remote_home: &Path, profile_id: &str) -> bool {
+    let models_yaml = remote_home.join("config").join("models.yaml");
+    let Ok(raw) = std::fs::read_to_string(&models_yaml) else {
+        return false;
+    };
+    let needle = format!("  {profile_id}:");
+    raw.lines().any(|l| l.starts_with(&needle))
+}
+
 /// Launch a managed child `azo --server --managed-child <spec.json>` on the remote host
 /// (or isolated local shim directory) and return its readiness details.
 #[allow(clippy::too_many_arguments)]
@@ -871,6 +889,7 @@ pub async fn launch_remote_managed_child(
     owner: &Value,
     init: &Value,
     bootstrap: &Value,
+    llm_proxy: Option<&ChildLlmProxyLaunch>,
 ) -> Result<RemoteChildReady, String> {
     let remote_project = cfg.effective_project(project);
     let session_init = durable_init_to_session_init(init, child_session_id);
@@ -925,6 +944,34 @@ pub async fn launch_remote_managed_child(
         let stderr_log = std::fs::File::create(run_dir.join("child.stderr.log"))
             .map_err(|e| format!("create child stderr log: {e}"))?;
 
+        let proxy_cfg_path = if let Some(lp) = llm_proxy {
+            let mut cfg_val = lp.config_json.clone();
+            if let Some((ref active_id, ref fallback_obj)) = lp.hybrid_fallback
+                && !remote_local_shim_has_native_profile(&remote_home, active_id)
+                && let Some(root) = cfg_val.as_object_mut()
+            {
+                let profiles = root
+                    .entry(String::from("profiles"))
+                    .or_insert_with(|| json!({}));
+                if let Some(pm) = profiles.as_object_mut() {
+                    pm.insert(active_id.clone(), fallback_obj.clone());
+                }
+                let settings = root
+                    .entry(String::from("settings"))
+                    .or_insert_with(|| json!({}));
+                if let Some(sm) = settings.as_object_mut() {
+                    sm.insert(String::from("llm.profile"), Value::String(active_id.clone()));
+                }
+            }
+            let p = run_dir.join("proxy-models.json");
+            let bytes = serde_json::to_vec_pretty(&cfg_val)
+                .map_err(|e| format!("encode proxy-models.json: {e}"))?;
+            write_private_file(&p, &bytes)?;
+            Some((p, lp.token.clone()))
+        } else {
+            None
+        };
+
         let mut cmd = Command::new(&cfg.remote_azo_bin);
         cmd.arg("--server")
             .arg("--managed-child")
@@ -940,8 +987,13 @@ pub async fn launch_remote_managed_child(
             .arg("--cwd")
             .arg(&remote_workdir)
             .arg("--ws")
-            .arg("127.0.0.1:0")
-            .args(&cfg.remote_extra_args)
+            .arg("127.0.0.1:0");
+        if let Some((ref cfg_path, ref tok)) = proxy_cfg_path {
+            cmd.arg("--config")
+                .arg(cfg_path)
+                .env(crate::llm_proxy::PROXY_TOKEN_ENV_VAR, tok);
+        }
+        cmd.args(&cfg.remote_extra_args)
             .env("AZO_HOME", &remote_home)
             .env_remove("AZO_TUI_WS_BACKEND_CMD")
             .stdin(Stdio::null())
@@ -1029,7 +1081,7 @@ pub async fn launch_remote_managed_child(
         .unwrap_or(cfg.target.as_str());
     let safe_sid = safe_component(child_session_id);
     let remote_home_expr = if cfg.remote_azo_home.trim().is_empty() {
-        String::from("\"$HOME/.local/share/azo\"")
+        String::from("\"$HOME/.local/share/azo-rs\"")
     } else {
         shell_quote(cfg.remote_azo_home.trim())
     };
@@ -1064,6 +1116,74 @@ pub async fn launch_remote_managed_child(
     for (k, v) in &cfg.remote_env {
         env_prefix.push_str(&format!("{k}={} ", shell_quote(v)));
     }
+    let mut proxy_setup_block = String::new();
+    let mut proxy_cli_arg = String::new();
+    if let Some(lp) = llm_proxy {
+        let cfg_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            serde_json::to_vec(&lp.config_json)
+                .map_err(|e| format!("encode proxy config: {e}"))?,
+        );
+        let hybrid_b64 = match &lp.hybrid_fallback {
+            Some((id, obj)) => base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                serde_json::to_vec(&json!({ "id": id, "profile": obj }))
+                    .map_err(|e| format!("encode hybrid fallback: {e}"))?,
+            ),
+            None => String::new(),
+        };
+        env_prefix.push_str(&format!(
+            "{}={} ",
+            crate::llm_proxy::PROXY_TOKEN_ENV_VAR,
+            shell_quote(&lp.token)
+        ));
+        proxy_cli_arg = String::from(" --config \"$RDIR/proxy-models.json\"");
+        proxy_setup_block = format!(
+            r#"PROXY_CFG="$RDIR/proxy-models.json"
+rm -f "$PROXY_CFG"
+python3 - "$PROXY_CFG" "$RHOME" "{cfg_b64}" "{hybrid_b64}" "{rport}" <<'PYEOF'
+import base64, json, os, socket, sys, time
+out_path, rhome, cfg_b64, hybrid_b64, rport = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
+cfg = json.loads(base64.b64decode(cfg_b64))
+if hybrid_b64:
+    hb = json.loads(base64.b64decode(hybrid_b64))
+    pid = hb["id"]
+    prof = hb["profile"]
+    api = (prof.get("api") or "").strip()
+    models_yaml = os.path.join(rhome, "config", "models.yaml")
+    has_profile = False
+    try:
+        with open(models_yaml, "r", encoding="utf-8", errors="ignore") as f:
+            needle = f"  {{pid}}:"
+            has_profile = any(line.startswith(needle) for line in f)
+    except OSError:
+        pass
+    has_key = True
+    if api in ("anthropic", "anthropic_messages"):
+        has_key = bool(os.environ.get("ANTHROPIC_API_KEY"))
+    elif api in ("gemini", "google", "google_genai"):
+        has_key = bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
+    elif api in ("openai", "openai_responses", "openai_compat", "chat_completions"):
+        has_key = bool(os.environ.get("OPENAI_API_KEY"))
+    if not (has_profile and has_key):
+        cfg.setdefault("profiles", {{}})[pid] = prof
+        cfg.setdefault("settings", {{}})["llm.profile"] = pid
+fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as f:
+    json.dump(cfg, f)
+deadline = time.monotonic() + 3.0
+while time.monotonic() < deadline:
+    try:
+        s = socket.create_connection(("127.0.0.1", rport), 0.2)
+        s.close()
+        break
+    except OSError:
+        time.sleep(0.05)
+PYEOF
+"#,
+            rport = lp.remote_port,
+        );
+    }
     let extra_args: String = cfg
         .remote_extra_args
         .iter()
@@ -1092,9 +1212,9 @@ fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, "w") as f:
     json.dump(spec, f)
 PYEOF
-{env_prefix}AZO_HOME="$RHOME" nohup {azo_bin} --server --managed-child "$SPEC" \
+{proxy_setup_block}{env_prefix}AZO_HOME="$RHOME" nohup {azo_bin} --server --managed-child "$SPEC" \
   --state-root "$RHOME" --local-state-root "$RHOME/local" --store-root "$RHOME/live" \
-  --project {proj} --cwd "$RWD" --ws 127.0.0.1:0{extra_args} \
+  --project {proj} --cwd "$RWD" --ws 127.0.0.1:0{proxy_cli_arg}{extra_args} \
   </dev/null >"$RDIR/child.stdout.log" 2>"$RDIR/child.stderr.log" &
 CPID=$!
 i=0
@@ -1283,6 +1403,49 @@ pub async fn start_ssh_tcp_forward(
     Ok((format!("ws://127.0.0.1:{local_port}{path}"), child))
 }
 
+/// Allocate an ephemeral loopback port on the remote SSH host.
+pub async fn pick_remote_free_port(cfg: &SshConfig, target: &str) -> Result<u16, String> {
+    let out = run_ssh_command(
+        cfg,
+        target,
+        "python3 -c 'import socket; s=socket.socket(); s.bind((\"127.0.0.1\",0)); print(s.getsockname()[1]); s.close()'",
+    )
+    .await?;
+    out.trim()
+        .parse::<u16>()
+        .map_err(|e| format!("parse remote free port '{}': {e}", out.trim()))
+}
+
+/// Start an `ssh -N -R 127.0.0.1:<remote_port>:127.0.0.1:<local_port> <target>` reverse tunnel.
+pub async fn start_ssh_reverse_tcp_forward(
+    cfg: &SshConfig,
+    target: &str,
+    remote_port: u16,
+    local_port: u16,
+) -> Result<Child, String> {
+    let forward_spec = format!("127.0.0.1:{remote_port}:127.0.0.1:{local_port}");
+    let mut child = Command::new(&cfg.ssh_bin)
+        .args(&cfg.ssh_args)
+        .arg("-N")
+        .arg("-o")
+        .arg("ExitOnForwardFailure=yes")
+        .arg("-R")
+        .arg(&forward_spec)
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn ssh reverse tcp forward: {e}"))?;
+
+    // Brief early-exit check (the remote launch script also waits for the port to bind).
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    if let Ok(Some(st)) = child.try_wait() {
+        return Err(format!("ssh reverse tcp forward exited early ({st})"));
+    }
+    Ok(child)
+}
+
 pub async fn list_remote_saved_sessions(
     cfg: &SshConfig,
     local_root: &Path,
@@ -1294,7 +1457,7 @@ pub async fn list_remote_saved_sessions(
         return Ok(read_local_shim_saved_sessions(&remote_home, remote_project));
     }
     let remote_home_expr = if cfg.remote_azo_home.trim().is_empty() {
-        String::from("\"$HOME/.local/share/azo\"")
+        String::from("\"$HOME/.local/share/azo-rs\"")
     } else {
         shell_quote(cfg.remote_azo_home.trim())
     };
@@ -1418,7 +1581,7 @@ pub async fn list_remote_live_sessions(
             .collect());
     }
     let remote_home_expr = if cfg.remote_azo_home.trim().is_empty() {
-        String::from("\"$HOME/.local/share/azo\"")
+        String::from("\"$HOME/.local/share/azo-rs\"")
     } else {
         shell_quote(cfg.remote_azo_home.trim())
     };
@@ -1495,7 +1658,7 @@ pub async fn delete_remote_saved_session(
         return Err(format!("remote session '{session_id}' not found"));
     }
     let remote_home_expr = if cfg.remote_azo_home.trim().is_empty() {
-        String::from("\"$HOME/.local/share/azo\"")
+        String::from("\"$HOME/.local/share/azo-rs\"")
     } else {
         shell_quote(cfg.remote_azo_home.trim())
     };
@@ -1625,7 +1788,7 @@ pub async fn revive_remote_saved_session(
     }
 
     let remote_home_expr = if cfg.remote_azo_home.trim().is_empty() {
-        String::from("\"$HOME/.local/share/azo\"")
+        String::from("\"$HOME/.local/share/azo-rs\"")
     } else {
         shell_quote(cfg.remote_azo_home.trim())
     };
