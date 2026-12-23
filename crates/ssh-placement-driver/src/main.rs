@@ -958,7 +958,7 @@ impl SshPlacementDriver {
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&ctx.project);
-                match list_remote_live_sessions(&cfg, &ctx.local_root).await {
+                match list_remote_live_sessions(&cfg, &ctx.local_root, project).await {
                     Ok(entries) => {
                         let wire: Vec<Value> = entries
                             .into_iter()
@@ -998,7 +998,7 @@ impl SshPlacementDriver {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let entries = match list_remote_live_sessions(&cfg, &ctx.local_root).await {
+                let entries = match list_remote_live_sessions(&cfg, &ctx.local_root, &ctx.project).await {
                     Ok(e) => e,
                     Err(e) => return OpOutcome::Completed(json!({ "error": e })),
                 };

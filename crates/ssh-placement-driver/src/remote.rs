@@ -1250,9 +1250,10 @@ PYEOF
         r#"set -eu
 RHOME={remote_home_expr}
 RWD={remote_wd_expr}
+COORD="$RHOME/projects/{proj_raw}/coordination"
 RDIR="$RHOME/ssh-runtime/{safe_sid}"
 SDIR="/tmp/azo-ssh-$(id -u)"
-mkdir -p "$RDIR" "$SDIR" "$RHOME/local" "$RHOME/live" "$RWD"
+mkdir -p "$RDIR" "$SDIR" "$RHOME/local" "$COORD" "$RWD"
 chmod 700 "$RDIR" "$SDIR"
 CTRL="$SDIR/{sock_fname}"
 READY="$RDIR/ready.json"
@@ -1268,7 +1269,7 @@ with os.fdopen(fd, "w") as f:
     json.dump(spec, f)
 PYEOF
 {proxy_setup_block}{env_prefix}AZO_HOME="$RHOME" nohup {azo_bin} --server --managed-child "$SPEC" \
-  --state-root "$RHOME" --local-state-root "$RHOME/local" --store-root "$RHOME/live" \
+  --state-root "$RHOME" --local-state-root "$RHOME/local" --store-root "$COORD" \
   --project {proj} --cwd "$RWD" --ws 127.0.0.1:0{proxy_cli_arg}{extra_args} \
   </dev/null >"$RDIR/child.stdout.log" 2>"$RDIR/child.stderr.log" &
 CPID=$!
@@ -1286,7 +1287,7 @@ while [ ! -f "$READY" ]; do
   fi
   sleep 0.05
 done
-python3 - "$READY" "$RHOME/live/records/live" <<'PYEOF'
+python3 - "$READY" "$COORD/records/live" <<'PYEOF'
 import glob, json, os, sys
 ready = json.load(open(sys.argv[1]))
 iid = ready.get("instance_id") or ""
@@ -1318,6 +1319,7 @@ PYEOF
 "#,
         azo_bin = shell_quote(&cfg.remote_azo_bin),
         proj = shell_quote(remote_project),
+        proj_raw = safe_component(remote_project),
     );
 
     let out = run_ssh_command(cfg, target, &script).await?;
@@ -1626,7 +1628,9 @@ PYEOF
 pub async fn list_remote_live_sessions(
     cfg: &SshConfig,
     local_root: &Path,
+    project: &str,
 ) -> Result<Vec<RemoteLiveEntry>, String> {
+    let remote_project = cfg.effective_project(project);
     if cfg.local_shim_mode {
         let remote_home = cfg.effective_azo_home(local_root);
         let coord = remote_home.join("live");
@@ -1640,10 +1644,11 @@ pub async fn list_remote_live_sessions(
     } else {
         shell_quote(cfg.remote_azo_home.trim())
     };
+    let proj_safe = safe_component(remote_project);
     let script = format!(
         r#"set -eu
 RHOME={remote_home_expr}
-python3 - "$RHOME/live/records/live" <<'PYEOF'
+python3 - "$RHOME/projects/{proj_safe}/coordination/records/live" <<'PYEOF'
 import glob, json, os, sys
 out = []
 if os.path.isdir(sys.argv[1]):
@@ -1653,6 +1658,14 @@ if os.path.isdir(sys.argv[1]):
             st = (v.get("status") or "").lower()
             if st == "stopped":
                 continue
+            pid = v.get("pid")
+            if isinstance(pid, int) and pid > 0:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    continue
+                except PermissionError:
+                    pass
             md = v.get("metadata") or {{}}
             out.append({{
                 "session_id": v.get("session_id") or "",
@@ -1757,7 +1770,7 @@ pub async fn revive_remote_saved_session(
     project: &str,
     session_id: &str,
 ) -> Result<RemoteLiveEntry, String> {
-    let existing = list_remote_live_sessions(cfg, local_root).await?;
+    let existing = list_remote_live_sessions(cfg, local_root, project).await?;
     if let Some(live) = existing
         .into_iter()
         .find(|r| r.session_id == session_id && !r.websocket_url.is_empty())
@@ -1865,20 +1878,22 @@ pub async fn revive_remote_saved_session(
         r#"set -eu
 RHOME={remote_home_expr}
 RWD={remote_wd_expr}
-mkdir -p "$RHOME/local" "$RHOME/live" "$RWD"
+COORD="$RHOME/projects/{proj_raw}/coordination"
+mkdir -p "$RHOME/local" "$COORD" "$RWD"
 {env_prefix}AZO_HOME="$RHOME" nohup {azo_bin} --server --resume {sid} --lifecycle background \
-  --state-root "$RHOME" --local-state-root "$RHOME/local" --store-root "$RHOME/live" \
+  --state-root "$RHOME" --local-state-root "$RHOME/local" --store-root "$COORD" \
   --project {proj} --cwd "$RWD" --ws 127.0.0.1:0{extra_args} \
   </dev/null >/dev/null 2>&1 &
 "#,
         azo_bin = shell_quote(&cfg.remote_azo_bin),
         sid = shell_quote(session_id),
         proj = shell_quote(remote_project),
+        proj_raw = safe_component(remote_project),
     );
     let _ = run_ssh_command(cfg, &cfg.target, &script).await?;
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
-        if let Ok(list) = list_remote_live_sessions(cfg, local_root).await
+        if let Ok(list) = list_remote_live_sessions(cfg, local_root, project).await
             && let Some(live) = list
                 .into_iter()
                 .find(|r| r.session_id == session_id && !r.websocket_url.is_empty())

@@ -350,7 +350,13 @@ impl EnvFixture {
     /// wrapper script that executes remote shell commands via `/bin/sh -c` and forwards
     /// `-N -L` Unix-socket & TCP tunnels in Python!
     fn new_real_ssh_mock(tag: &str, mock_url: &str) -> Self {
-        let fx = Self::new(tag, mock_url);
+        let mut fx = Self::new(tag, mock_url);
+        fx.remote_coord = fx
+            ._remote_home
+            .join("projects")
+            .join("ssh-e2e-proj")
+            .join("coordination");
+        fs::create_dir_all(&fx.remote_coord).unwrap();
         let ssh_wrapper = fx._guard.path().join("mock-ssh.py");
         let script = r#"#!/usr/bin/env python3
 import os, select, socket, subprocess, sys, threading
